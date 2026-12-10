@@ -198,8 +198,16 @@ class Node(Connectionist, Logger, Serializer):
         """ called to interrupt the node, ie stop processing and close all bridges """
         self.info('Stopping (interruption)')
         self.stopped = True
-        self._onbeforestop()
+        try:
+            self._onbeforestop()
+        finally:
+            # even if the hook raised: stop listening and release the bridges, or a sender in another
+            # process may wait at its exit for this node to read what is left
+            self._stop_bridges()
+        self._onstop()
 
+    # _computer thread
+    def _stop_bridges(self):
         # if we call this _finish will still be triggered
         if self._bridges_closed and not self._bridges_closed.done():
             self._bridges_closed.cancel()
@@ -221,8 +229,6 @@ class Node(Connectionist, Logger, Serializer):
         if self.output_connections:
             # closes every output bridge at once (used to be called once per connection)
             self.data_storage.close_bridges()
-
-        self._onstop()
 
     # _computer thread
     def _finish(self, task=None):

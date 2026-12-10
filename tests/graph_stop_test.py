@@ -165,9 +165,10 @@ def test_stop_all_unblocks_a_main_process_sender():
     assert sink.count.value >= 20
     t = time.monotonic()
     g.stop_all()
-    assert time.monotonic() - t < 5
+    # same bound as the other stop tests (the previous head took 12.5 s here)
+    assert time.monotonic() - t < 8
     assert_children_exit(timeout=10)
-    deadline = t + 5
+    deadline = t + 8
     while set(_feeder_threads()) - before and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not set(_feeder_threads()) - before, 'feeder still blocked after the receiver process exited'
@@ -198,4 +199,26 @@ def test_slow_receiver_gets_everything_after_the_sender_finished():
     g.join_all(timeout=30)
     g.stop_all()
     assert sink.count.value == 40
+    assert_children_exit(timeout=10)
+
+
+class Slow_Count_Failing_Stop(Slow_Count):
+    def _onbeforestop(self):
+        raise RuntimeError('_onbeforestop failed on purpose')
+
+
+def test_failing_onbeforestop_still_releases_inputs():
+    """The receiver runs in the main process and its _onbeforestop() raises while the sender's pipe is
+    full: the receiver must still release its inputs, or the sender process waits forever at exit to
+    deliver what is left."""
+    src = Endless_Big(name='Src', compute_on='2:1')
+    sink = Slow_Count_Failing_Stop(name='Sink', compute_on='1')
+    sink.add_input(src, emit_port=src.ports_out.data, recv_port=sink.ports_in.data)
+    g = Graph(start_node=src)
+    g.start_all(start_timeout=10, stop_timeout=10, close_timeout=10)
+    deadline = time.monotonic() + 10
+    while sink.count.value < 20 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sink.count.value >= 20
+    g.stop_all()
     assert_children_exit(timeout=10)

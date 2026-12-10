@@ -78,8 +78,10 @@ class Graph(Logger):
 
         # every computer process is forked now: drop the bridge resources this (main) process inherited
         # but doesn't use (e.g. pipe ends of process bridges between two computer processes)
-        release_unused_pipe_ends('', [b for node_bridges in bridges.values()
-                                      for b in [*sum(node_bridges['emit'].values(), []), *node_bridges['recv'].values()]])
+        # (every bridge is listed twice, as emit of one node and recv of another: collect each once)
+        release_unused_pipe_ends('', {b for node_bridges in bridges.values()
+                                      for b in (*(b for port_bridges in node_bridges['emit'].values() for b in port_bridges),
+                                                *node_bridges['recv'].values())})
 
         self.info('Starting up computers')
         for cmp in self.computers:

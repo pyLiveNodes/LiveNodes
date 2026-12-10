@@ -89,9 +89,19 @@ def local_child_main(location, successor, successor_args,
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         
-    loop.run_until_complete(_run_until())
-    loop.run_until_complete(loop.shutdown_asyncgens())
-    loop.close()
+    try:
+        loop.run_until_complete(_run_until())
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    finally:
+        loop.close()
+        # However the loop ended (also without node.stop(), e.g. a node failed): nothing reads these
+        # inputs anymore, so senders in other processes must not wait at their exit to deliver to them
+        for node_bridges in bridges:
+            for bridge in node_bridges['recv'].values():
+                try:
+                    bridge.stop_recv()
+                except Exception:
+                    log.exception(f'Could not release input bridge {bridge}')
     close_complete.set()
     log.info(f"[{location}] child_main exiting <<<")
 
