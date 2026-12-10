@@ -12,12 +12,14 @@ class Processor_process(Processor_base):
         return f"CMP-PR:{self.location}"
 
     def _make_events(self, ready_timeout=30, start_timeout=30, stop_timeout=30, close_timeout=30):
-        # Manager-based events for inter-process
-        self.manager = MP_CTX.Manager()
-        self.evts_ready = (self.manager.Event(), self.manager.Event(), ready_timeout)
-        self.evts_start = (self.manager.Event(), self.manager.Event(), start_timeout)
-        self.evts_stop = (self.manager.Event(), self.manager.Event(), stop_timeout)
-        self.evts_close = (self.manager.Event(), self.manager.Event(), close_timeout)
+        # Process-shared events, handed to the child as Process arguments (works with fork and spawn).
+        # These used to be Manager events: a manager server process per computer, and every wait/poll
+        # in child_main was a round trip to it.
+        self.manager = None
+        self.evts_ready = (MP_CTX.Event(), MP_CTX.Event(), ready_timeout)
+        self.evts_start = (MP_CTX.Event(), MP_CTX.Event(), start_timeout)
+        self.evts_stop = (MP_CTX.Event(), MP_CTX.Event(), stop_timeout)
+        self.evts_close = (MP_CTX.Event(), MP_CTX.Event(), close_timeout)
 
     def _make_queue(self):
         # use spawn-context Queue to avoid forking issues
