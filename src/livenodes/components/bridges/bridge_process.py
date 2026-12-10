@@ -5,6 +5,7 @@ import os
 import pickle
 import queue
 import threading
+import weakref
 import multiprocessing as mp
 from multiprocessing import util
 from multiprocessing.reduction import ForkingPickler
@@ -131,18 +132,23 @@ class Bridge_process(Bridge_stream):
         self._feeder = threading.Thread(target=_feed, args=(self._outbox, self._writer, str(self)),
                                         name=f'Bridge_process feeder {id(self)}', daemon=True)
         self._feeder.start()
-        # Like multiprocessing.Queue: at process exit (or once the bridge is collected), let the feeder
-        # send what is queued and join it, so no item is lost. cancel_join_thread() opts out.
+        # Like multiprocessing.Queue: at process exit, let the feeder send what is queued and join it, so
+        # no item is lost (cancel_join_thread() opts out). Collecting the bridge only tells the feeder to
+        # stop. The join hangs off the thread object (alive threads are never collected), not the bridge:
+        # on GC weakref callbacks run newest first, so a join attached to the bridge would wait for a
+        # stop item that is only sent after it.
         util.Finalize(self, Bridge_process._finalize_stop, (self._outbox,), exitpriority=10)
-        util.Finalize(self, Bridge_process._finalize_join, (self._feeder, self._join_feeder), exitpriority=-5)
+        util.Finalize(self._feeder, Bridge_process._finalize_join, (weakref.ref(self._feeder), self._join_feeder),
+                      exitpriority=-5)
 
     @staticmethod
     def _finalize_stop(outbox):
         outbox.put(_STOP)
 
     @staticmethod
-    def _finalize_join(feeder, join_feeder):
-        if join_feeder[0] and feeder.is_alive():
+    def _finalize_join(feeder_ref, join_feeder):
+        feeder = feeder_ref()
+        if feeder is not None and join_feeder[0] and feeder.is_alive():
             feeder.join()
 
     def cancel_join_thread(self):
@@ -182,6 +188,9 @@ class Bridge_process(Bridge_stream):
     async def _fill_inbox(self):
         self._read_available()
         if self._inbox:
+            # data was waiting already: still yield once, so a sender that keeps the pipe full can't
+            # keep this loop from running other bridges, nodes and the stop request
+            await asyncio.sleep(0)
             return
         loop = asyncio.get_running_loop()
         if self._eof:

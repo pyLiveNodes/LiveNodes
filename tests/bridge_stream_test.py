@@ -222,7 +222,7 @@ def test_process_bridge_many_small_items_in_order():
 
 
 def test_process_bridge_reused_object_arrives_as_separate_objects():
-    """Batches share a pickle memo; an object put twice must still arrive as two objects."""
+    """Entries are independent pickles (also within a batch): an object put twice arrives as two objects."""
     bridge = Bridge_process()
     sender = mp.get_context('fork').Process(target=_send_reused_buffer, args=(bridge, 200))
     sender.start()
@@ -285,3 +285,26 @@ def test_put_after_close_is_dropped(cls):
     bridge.put(1, 'late')
     got, nones = drain(bridge)
     assert got == [(0, 'a')] and nones == 1
+
+
+def test_process_bridge_collected_without_close_does_not_hang():
+    """Dropping a bridge whose feeder runs (put() without close()) must not block the collecting
+    thread: the feeder is told to stop, the exit-time join is not triggered by GC."""
+    import gc
+
+    def drop():
+        bridge = Bridge_process()
+        bridge.put(0, 'x')
+        feeder = bridge._feeder
+        time.sleep(0.2)  # let the feeder send the item and block waiting for the next one
+        del bridge
+        gc.collect()
+        return feeder
+
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault('feeder', drop()), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive(), "collecting the bridge blocked"
+    result['feeder'].join(5)
+    assert not result['feeder'].is_alive()

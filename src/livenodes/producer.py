@@ -24,7 +24,7 @@ class Producer(Node, abstract_class=True):
 
         self.stop_event = th.Event()
         self.finished_event = th.Event()
-        # thread running this node's event loop (set in _onstart)
+        # thread running this node's event loop (set in start())
         self._loop_thread = None
 
 
