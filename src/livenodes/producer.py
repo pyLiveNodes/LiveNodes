@@ -81,6 +81,9 @@ class Producer(Node, abstract_class=True):
                 self._report(node=self)
             # allow others to chime in
             await asyncio.sleep(0)
+            if self.data_storage._net_out:
+                # an output goes to another host: don't produce faster than it can take (back-pressure)
+                await self.data_storage.wait_writable(self.stop_event)
 
         # we need to call _finish ourselfes, as we don't have any inputs and thus did not create a future on the close of those inputs
         self._finish()

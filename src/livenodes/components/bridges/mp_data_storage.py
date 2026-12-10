@@ -6,6 +6,16 @@ from livenodes import get_registry
 import logging
 logger = logging.getLogger('livenodes')
 
+
+def _on_this_machine(location):
+    """'local@1:2' -> '1:2': the 'local' host part (the starting machine) needs no distributed run.
+    Other host parts are kept (and need Graph.start_all(distributed=...), which resolves them itself)."""
+    if location and '@' in location:
+        host, rest = location.split('@', 1)
+        if host.strip().lower() == 'local':
+            return rest
+    return location
+
 # TODO: this should be part of Node class or at least a mixin?
 class Multiprocessing_Data_Storage(Logger):
     # enpoints should be dicts with con.key: bridge
@@ -21,11 +31,50 @@ class Multiprocessing_Data_Storage(Logger):
 
         for b in self.in_bridges.values():
             b.ready_recv()
-        
+
+        # output bridges with asynchronous back-pressure (network bridges, see wait_writable)
+        self._net_out = [b for bl in self.out_bridges.values() for b in bl if getattr(b, 'has_backpressure', False)]
+
+    # _from thread
+    def start_sending(self):
+        """Called when the node starts: network output bridges open their connections (see Bridge_network)."""
+        for b in self._net_out:
+            b.start_send()
+
+    # _from thread
+    def interrupt_sending(self):
+        """The node was stopped on request: network output bridges stop retrying and don't hold up the
+        process exit to deliver what is left (see Bridge_network.interrupt_send)."""
+        for b in self._net_out:
+            b.interrupt_send()
+
+    # _from thread
+    def congested(self):
+        return any(b.congested() for b in self._net_out)
+
+    # _from thread
+    async def wait_writable(self, stop_event=None):
+        """Wait until no output bridge is congested (only network bridges can be). Their put() never blocks
+        the event loop: the nodes wait here instead, at points where they would yield anyway, so other nodes
+        on the same loop keep running and a stop is noticed (stop_event, checked every 0.1 s)."""
+        for bridge in self._net_out:
+            while bridge.congested():
+                if stop_event is not None and stop_event.is_set():
+                    return
+                try:
+                    await asyncio.wait_for(bridge.wait_writable(), 0.1)
+                except asyncio.TimeoutError:
+                    pass
+
     @staticmethod
     def resolve_bridge(connection: Connection):
-        emit_loc = connection._emit_node.compute_on
-        recv_loc = connection._recv_node.compute_on
+        return Multiprocessing_Data_Storage.resolve_bridge_between(
+            _on_this_machine(connection._emit_node.compute_on), _on_this_machine(connection._recv_node.compute_on),
+            connection)
+
+    @staticmethod
+    def resolve_bridge_between(emit_loc, recv_loc, connection=None):
+        """Create the cheapest registered bridge that can connect these two locations."""
 
         # print('----')
         # print(connection)
@@ -39,7 +88,7 @@ class Multiprocessing_Data_Storage(Logger):
                 possible_bridges_pair.append((cost, bridge))
 
         if len(possible_bridges_pair) == 0:
-            raise ValueError('No known bridge for connection', connection)
+            raise ValueError('No known bridge for connection', connection if connection is not None else (emit_loc, recv_loc))
 
         possible_bridges = list(zip(*list(sorted(possible_bridges_pair, key=lambda t:t[0]))))[1]
         logger.debug(f'Possible Bridges in order: {possible_bridges}')

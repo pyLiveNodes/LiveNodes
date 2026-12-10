@@ -53,6 +53,9 @@ class Producer_async(Producer, abstract_class=True):
                 self._report(node=self)
             # allow others to chime in
             await asyncio.sleep(0)
+            if self.data_storage._net_out:
+                # an output goes to another host: don't produce faster than it can take (back-pressure)
+                await self.data_storage.wait_writable(self.stop_event)
 
         self._finish()
         self.finished_event.set()

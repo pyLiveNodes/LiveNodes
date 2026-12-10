@@ -39,9 +39,14 @@ def local_child_main(location, successor, successor_args,
 
     # wait until start
     with EventHandshakeChild(*start_event):
-        log.info('Starting Nodes')
-        for node in nodes:
-            node.start()
+        if stop_event[0].is_set():
+            # the stop was requested before the start (teardown of a start that failed elsewhere): don't
+            # start the nodes at all, only stop them below
+            log.info('Stop requested before start: not starting the nodes')
+        else:
+            log.info('Starting Nodes')
+            for node in nodes:
+                node.start()
         
     stop_request, stop_complete, stop_timeout = stop_event
     close_request, close_complete, close_timeout = close_event
@@ -57,6 +62,13 @@ def local_child_main(location, successor, successor_args,
         # if stop_event triggered, handle external stop
         if stop_future in done:
             log.info('Stopping nodes')
+            # stopped on request: network senders don't wait at this process's exit to deliver the rest
+            # (the receiving host may be frozen). Before node.stop(): its end of stream must not start a
+            # feeder for a node that never started
+            for node in nodes:
+                data_storage = getattr(node, 'data_storage', None)
+                if data_storage is not None and data_storage._net_out:
+                    data_storage.interrupt_sending()
             for node in nodes:
                 try:
                     node.stop()

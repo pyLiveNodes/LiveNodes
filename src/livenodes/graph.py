@@ -1,3 +1,5 @@
+import os
+import time
 from collections import defaultdict
 from .node import Node
 from .components.computer import parse_location, Processor_process
@@ -12,6 +14,10 @@ class Graph(Logger):
         self.nodes = Node.discover_graph(start_node)
 
         self.computers = []
+        # distributed runs (start_all(distributed=...)): node -> host name, and run errors (e.g. a lost host)
+        self.placement = {}
+        self._distributed = None
+        self._errors = []
 
         self.info(f'Handling {len(self.nodes)} nodes.')
 
@@ -43,9 +49,36 @@ class Graph(Logger):
 
         return bridges
 
-    def start_all(self, start_timeout=30, stop_timeout=30, close_timeout=30):
+    @property
+    def errors(self):
+        """Errors of the current/last distributed run (e.g. a host that disappeared mid-run)."""
+        if self._distributed is not None:
+            return list(self._distributed.errors)
+        return list(self._errors)
+
+    def _failed(self):
+        return self._distributed is not None and self._distributed.failed.is_set()
+
+    def start_all(self, start_timeout=30, stop_timeout=30, close_timeout=30, distributed=None):
+        """Start every node.
+
+        distributed: run the graph across hosts (see docs/advanced/distributed_hosts.md): True, a dict of
+        DistributedConfig options (hosts, render_remote, local_compute, allow_pickle, ...) or a
+        DistributedConfig. Default: the LIVENODES_DISTRIBUTED environment variable.
+        """
         self.info(f'Starting all {len(self.nodes)} nodes (set timeouts: start={start_timeout}, stop={stop_timeout}, close={close_timeout})')
         hosts, processes, threads = list(zip(*[parse_location(n.compute_on) for n in self.nodes]))
+
+        if distributed is None:
+            distributed = os.environ.get('LIVENODES_DISTRIBUTED', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        self._distributed = None
+        self.placement = {}
+        if distributed:
+            return self._start_distributed(distributed, start_timeout, stop_timeout, close_timeout)
+        pinned = [str(n) for n, h in zip(self.nodes, hosts) if h and h.lower() != 'local']
+        if pinned:
+            raise ValueError(f'{", ".join(pinned)} are pinned to other hosts (compute_on="host@..."): start the graph '
+                             'with start_all(distributed=True) (or LIVENODES_DISTRIBUTED=1)')
 
         # required for asyncio to work for local nodes
         # not required for threading, as there its already implemented.
@@ -86,35 +119,79 @@ class Graph(Logger):
         self.info('Starting up computers')
         for cmp in self.computers:
             cmp.start()
-                
+
+    def _start_distributed(self, distributed, start_timeout, stop_timeout, close_timeout):
+        from .distributed.coordinator import DistributedConfig, DistributedRun
+        run = DistributedRun(self, DistributedConfig.from_arg(distributed))
+        self._distributed = run
+        self.computers, bridges = run.build_computers(start_timeout=start_timeout, stop_timeout=stop_timeout,
+                                                      close_timeout=close_timeout)
+        self.placement = dict(run.placement)
+        self.info('Created computers:', list(map(str, self.computers)))
+        try:
+            self.info('Setting up computers')
+            for cmp in self.computers:
+                cmp.setup()
+            release_unused_pipe_ends('', bridges)
+            self.info('Starting up computers')
+            for cmp in self.computers:
+                cmp.start()
+        except BaseException:
+            self.error('Distributed start failed, tearing down')
+            try:
+                self.stop_all()
+            except Exception:
+                self.logger.exception('Teardown after a failed start failed')
+            raise
+
     def is_finished(self):
         # # print([(str(cmp), cmp.is_finished()) for cmp in self.computers])
-        return all([cmp.is_finished() for cmp in self.computers])
+        # a distributed run that lost a host counts as finished (failed, see errors)
+        return self._failed() or all([cmp.is_finished() for cmp in self.computers])
 
     def join_all(self, timeout=None):
         self.info('Joining computers')
+        if self._distributed is not None:
+            # wait for all computers together, and stop waiting as soon as the run failed (a lost host)
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not self.is_finished():
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                self._distributed.failed.wait(0.02)
+            return
         if timeout is not None:
             timeout = timeout / len(self.computers)
         for cmp in self.computers:
             cmp.join(timeout)
 
     def stop_all(self):
-        self.info('Stopping computers')
-        for cmp in self.computers:
-            cmp.stop()
+        try:
+            self.info('Stopping computers')
+            for cmp in self.computers:
+                try:
+                    cmp.stop()
+                except Exception:
+                    # keep going: every computer must be closed (and a distributed run torn down)
+                    self.logger.exception(f'Stopping {cmp} failed')
 
-        self.info('Closing computers')
-        for cmp in self.computers:
-            cmp.close()
+            self.info('Closing computers')
+            for cmp in self.computers:
+                try:
+                    cmp.close()
+                except Exception:
+                    self.logger.exception(f'Closing {cmp} failed')
+        finally:
+            self.computers = []
+            if self._distributed is not None:
+                self._distributed.close()
 
-        self.computers = []
-
-    def run_in_script(self, timeout=None):
+    def run_in_script(self, timeout=None, distributed=None):
         # TODO: rething this what is the api we actually can call here. ie sine local has a different api than thread and process i'm not sure if this works anymore...
-        """Run the graph as a script, blocking until all nodes are finished."""
+        """Run the graph as a script, blocking until all nodes are finished.
+        A distributed run that lost a host raises RemoteHostLost (after stopping everything)."""
         try:
             self.info('Starting Graph')
-            self.start_all(start_timeout=15, stop_timeout=15, close_timeout=15)
+            self.start_all(start_timeout=15, stop_timeout=15, close_timeout=15, distributed=distributed)
             self.info('Graph started, waiting for completion')
             self.join_all(timeout=timeout)
         except KeyboardInterrupt:
@@ -125,3 +202,6 @@ class Graph(Logger):
         finally:
             self.stop_all()
             self.info('Graph finished')
+        if self._failed():
+            from .distributed.coordinator import RemoteHostLost
+            raise RemoteHostLost('; '.join(self.errors))

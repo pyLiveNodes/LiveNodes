@@ -56,6 +56,9 @@ class Producer_Blocking(Producer, abstract_class=True):
                     self._emit_data(item, channel=port_lookup[port_name])
                     if tick:
                         self._ctr = self._clock.tick()
+                    if self.data_storage._net_out:
+                        # an output goes to another host: back-pressure (the thread's queue buffers meanwhile)
+                        await self.data_storage.wait_writable(self.stop_event)
                 self._report()
             except Exception as e:
                 self.error(e)

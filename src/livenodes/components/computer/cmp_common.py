@@ -60,9 +60,14 @@ def child_main(location, successor, successor_args,
     
     # wait for start signal
     with EventHandshakeChild(*start_event):
-        log.info('Starting Computers')
-        for proc in computers:
-            proc.start()
+        if stop_event[0].is_set():
+            # stop requested before the start (see Processor_base.stop): the sub-computers aren't started,
+            # stopping them below releases them without starting their nodes
+            log.info('Stop requested before start: not starting the computers')
+        else:
+            log.info('Starting Computers')
+            for proc in computers:
+                proc.start()
     
     # wait on stop_request or all finish
     # Check the computers first, so finished ones don't wait out a poll interval. The interval is short
@@ -96,6 +101,10 @@ class Processor_base(Logger):
     """
     successor = None
     # default child entrypoint
+
+    # handlers for the log records of computer processes (none by default: they are dropped). A distributed
+    # session sets its log forwarder here, so records from its processes reach the starting machine.
+    queue_listener_handlers = ()
 
     @classmethod
     def group_factory(cls, items, bridges, start_timeout=30, stop_timeout=30, close_timeout=30):
@@ -140,6 +149,8 @@ class Processor_base(Logger):
         self.evts_start = None
         self.evts_stop = None
         self.evts_close = None
+        # 'new' -> 'ready' (setup done) -> 'started'
+        self.phase = 'new'
         self.info(f'Creating {self.__class__.__name__} with {len(self.successor_args[0])} nodes ({self.successor_args[0][:10]}) at location {self.location}')
 
     def setup(self):
@@ -166,7 +177,7 @@ class Processor_base(Logger):
             self.info(f"Using parent log queue {self.parent_log_queue}")
             # logger = self.get_logger()
             # start listener to handle queued records and retain reference for cleanup
-            self.queue_listener = QueueListener(self.parent_log_queue)
+            self.queue_listener = QueueListener(self.parent_log_queue, *self.queue_listener_handlers)
             self.queue_listener.start()
 
 
@@ -188,6 +199,7 @@ class Processor_base(Logger):
         try:
             with EventHandshakeParent(*self.evts_ready):
                 self.info('Worker ready handshake complete')
+            self.phase = 'ready'
         except TimeoutError:
             self.error('Worker did not become ready in time, terminating')
             self._kill_worker()
@@ -198,6 +210,7 @@ class Processor_base(Logger):
         """Signal worker to start processing."""
         self.info('Starting')
         self.evts_start[0].set()
+        self.phase = 'started'
 
     def join(self, timeout=None):
         """Wait for worker to finish if processing ends."""
@@ -207,6 +220,15 @@ class Processor_base(Logger):
 
     def stop(self):
         """Signal worker to stop and wait for thread/process to exit via handshake."""
+        if self.evts_stop is None or self.phase == 'new':
+            # never set up, setup failed (the worker was killed then), or closed already: nothing to stop
+            return
+        if self.phase == 'ready':
+            # set up but never started (a start that failed elsewhere): the worker waits for the start
+            # signal. Request the stop first, then let it start: it sees the request right away and stops.
+            self.evts_stop[0].set()
+            self.evts_start[0].set()
+            self.phase = 'started'
         self.info(f'Requesting worker stop with timeout {self.evts_stop[-1]}')
         try:
             with EventHandshakeParent(*self.evts_stop):
@@ -217,14 +239,20 @@ class Processor_base(Logger):
     def close(self):
         """Signal close, wait, and clean up logging and worker."""
         self.info(f'Closing worker {self.worker.name if self.worker else "None"} with timeout {self.stop_timeout}')
-        # signal the child to exit
-        try:
-            with EventHandshakeParent(*self.evts_close):
-                self.info('Worker close handshake complete')
-        except TimeoutError:
-            self.warn('Worker did not acknowledge close request in time -> force termination')
-            # if the worker did not exit cleanly, we will try to kill it
+        if self.evts_close is not None and self.phase == 'ready':
+            self.stop()
+        if self.phase == 'new' and self.worker is not None:
+            # setup failed (e.g. the worker never got ready): no handshake to wait for, just make sure it's gone
             self._kill_worker()
+        # signal the child to exit
+        if self.evts_close is not None and self.phase != 'new':
+            try:
+                with EventHandshakeParent(*self.evts_close):
+                    self.info('Worker close handshake complete')
+            except TimeoutError:
+                self.warn('Worker did not acknowledge close request in time -> force termination')
+                # if the worker did not exit cleanly, we will try to kill it
+                self._kill_worker()
 
         # IMPORTANT: For some reason if we enable this the calc_twice test fails...
         # stop and cleanup queue listener if used
