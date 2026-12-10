@@ -4,6 +4,7 @@ from functools import partial
 import multiprocessing as mp
 import pathlib
 import traceback
+import logging
 
 from .components.utils.perf import Time_Per_Call, Time_Between_Call
 from .components.port import Port
@@ -49,12 +50,17 @@ class Node(Connectionist, Logger, Serializer):
             self._call_user_fn_process = partial(self._perf_framework.call_fn, partial(self._perf_user_fn.call_fn, self._call_user_fn))
         else:
             self._call_user_fn_process = self._call_user_fn
+        # _process calls process() directly (same error handling) unless timing or a custom _call_user_fn is used
+        self._inline_process = not should_time and type(self)._call_user_fn is Node._call_user_fn
 
         self.bridge_listeners = []
 
         self.locked = mp.Event()
 
         self._ctr = None
+
+        # output port lookups, cached in ready() (see _cache_out_ports)
+        self._out_ports = None
 
         self.ret_accumulated = None
         self._bridges_closed = None
@@ -172,6 +178,9 @@ class Node(Connectionist, Logger, Serializer):
         # see _should_process for more details
         self._required_keys = [(x.key, not x.key in self.data_storage.in_bridges) for x in self.ports_in if not x.optional or self._is_input_connected(x)]
 
+        # ports are locked from here on: cache the output port lookups used by every _emit_data call
+        self._cache_out_ports()
+
         return self._finished
 
     # _computer thread
@@ -204,6 +213,8 @@ class Node(Connectionist, Logger, Serializer):
         # close bridges telling the following nodes they will not receive input from us anymore
         for con in self.output_connections:
             self.debug('Closing', str(con))
+        if self.output_connections:
+            # closes every output bridge at once (used to be called once per connection)
             self.data_storage.close_bridges()
 
         self._onstop()
@@ -304,25 +315,40 @@ class Node(Connectionist, Logger, Serializer):
         #     # print('parent', parent_caller.filename)
         #     self.warn('_emit_data should only be called by nodes directly if they know what they ')
 
-        if channel is None:
-            channel = list(self.ports_out._asdict().values())[0].key
-        elif isinstance(channel, Port):
-            channel = channel.key
-        elif type(channel) == str:
+        out_ports = self._out_ports
+        if out_ports is None:
+            # not readied yet (ports may still change until then): look them up every time
+            out_ports = {p.key: p for p in self.ports_out}
+
+        # str first: that is what ret() dicts use
+        if type(channel) == str:
             # self.info(f'Call by str will be deprecated, got: {channel}', [p.key for p in self.ports_out])
-            if channel not in [p.key for p in self.ports_out]:
+            if channel not in out_ports:
                 #._fields:
                 raise ValueError(f'Unknown Port {str(self)}.{channel}')
+        elif channel is None:
+            channel = next(iter(out_ports))
+        elif isinstance(channel, Port):
+            channel = channel.key
 
         clock = self._ctr if ctr is None else ctr
 
         if __debug__:
             # checks if the sent data adhere to the set port type
-            val_ok, msg = self.get_port_out_by_key(channel).check_value(data)
+            port = out_ports.get(channel)
+            if port is None:
+                port = self.get_port_out_by_key(channel)
+            val_ok, msg = port.check_value(data)
             assert val_ok, f"Error: {msg}; On channel: {str(self)}.{channel}"
 
-        self.debug(f'Emitting data of {type(data)} over {channel} at clock: {clock} / ctr: {ctr}')
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.debug(f'Emitting data of {type(data)} over {channel} at clock: {clock} / ctr: {ctr}')
         self.data_storage.put(channel, clock, data)
+
+    def _cache_out_ports(self):
+        """Map output port key -> port (in Ports_collection order). Cached once the node is readied, as
+        ports are locked from then on."""
+        self._out_ports = {p.key: p for p in self.ports_out}
 
 
     def _process(self, ctr):
@@ -330,7 +356,9 @@ class Node(Connectionist, Logger, Serializer):
         called in location of self
         called every time something is put into the queue / we received some data (ie if there are three inputs, we expect this to be called three times, before the clock should advance)
         """
-        self.debug('_Process triggered')
+        debug = self.logger.isEnabledFor(logging.DEBUG)
+        if debug:
+            self.debug('_Process triggered')
         assert (self._ctr is None) or (self._ctr <= ctr), "Ctr already processed"
 
         # update current state, based on own clock
@@ -340,26 +368,41 @@ class Node(Connectionist, Logger, Serializer):
         # and connections should only be allowed between compatible types
 
         # sure?
-        self._report(current_state = {"ctr": ctr, "data": _current_data})
+        if self.reporters:
+            self._report(current_state = {"ctr": ctr, "data": _current_data})
 
         # check if all required data to proceed is available and then call process
         # then cleanup aggregated data and advance our own clock
         if self._should_process(**_current_data):
-            self.debug('[Processed]', ctr, _current_data.keys())
+            if debug:
+                self.debug('[Processed]', ctr, _current_data.keys())
             self._ctr = ctr
-            emit_data = self._call_user_fn_process(self.process, 'process', **_current_data, _ctr=ctr)
+            if not self._inline_process:
+                emit_data = self._call_user_fn_process(self.process, 'process', **_current_data, _ctr=ctr)
+            else:
+                # same as _call_user_fn, inlined: saves a frame and a kwargs copy per message
+                try:
+                    emit_data = self.process(**_current_data, _ctr=ctr)
+                except Exception as e:
+                    self.error('failed to execute process')
+                    self.error(e)
+                    self.error(traceback.format_exc())
+                    emit_data = None
             if emit_data is not None:
                 emit_ctr = None
                 if type(emit_data) == tuple:
                     emit_data, emit_ctr = emit_data
                 for key, val in emit_data.items():
                     self._emit_data(data=val, channel=key, ctr=emit_ctr)
-            self.debug('process fn finished')
-            self._report(node = self) # for latency and calc reasons
+            if debug:
+                self.debug('process fn finished')
+            if self.reporters:
+                self._report(node = self) # for latency and calc reasons
             self.data_storage.discard_before(ctr)
-        else:
+        elif debug:
             self.debug('[Skipped]', ctr, _current_data.keys())
-        self.debug('_Process finished')
+        if debug:
+            self.debug('_Process finished')
 
     # === Performance Stuff =================
     # def timeit(self):
@@ -400,20 +443,19 @@ class Node(Connectionist, Logger, Serializer):
         "not closed" is more expensive to calc so we hope for early termination in the first condition as those values do not change, we should pre-calc them in _on_start or similar
         -> see ready() for the pre-calculation
         """
-        given_keys = set(kwargs.keys())
-        required_keys = set([key for key, key_not_in_bridge in self._required_keys if
-            # the key is required as long as the bridge is not closed and empty
-            # if the key is is not present in the storage bridges, the node is wrongly connected, but the key should still be required
-            # if key_not_in_bridge or returns True early not evaluating the second part
-            # if key_not_in_bridge is false (ie the key is present), the second part determines if the whole statement is true
-            (key_not_in_bridge or \
-            not self.data_storage.in_bridges[key].closed_and_empty())
-        ])
-
+        # Same result as `set(kwargs) >= {required keys}`, but a key that was given never needs the
+        # (more expensive) closed_and_empty() check, and no sets are built per message.
         # it's okay if we get more keys than are needed
         # e.g. we might get one key, whose bridge is then closed and get the other key later
         # then the given would move from {1} to {1, 2} and the required would have moved from {1, 2} to {2} => given >= required
-        return given_keys >= required_keys
+        for key, key_not_in_bridge in self._required_keys:
+            if key in kwargs:
+                continue
+            # the key is required as long as the bridge is not closed and empty
+            # if the key is is not present in the storage bridges, the node is wrongly connected, but the key should still be required
+            if key_not_in_bridge or not self.data_storage.in_bridges[key].closed_and_empty():
+                return False
+        return True
 
     def process_time_series(self, ts):
         return ts

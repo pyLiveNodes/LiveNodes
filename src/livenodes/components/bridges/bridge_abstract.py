@@ -60,12 +60,17 @@ class Bridge(Logger):
     # _to thread
     # TODO: rename, this is not before, but before and including
     def discard_before(self, ctr):
-        # TODO: this should be doable more efficiently...
-        # maybe choose a diferent datasetructur
-        self._read = {
-            key: val
-            for key, val in self._read.items() if key > ctr
-        }
+        # called once per processed message: usually _read only holds this ctr, so drop it in place
+        # instead of rebuilding the dict
+        read = self._read
+        if not read:
+            return
+        stale = [key for key in read if key <= ctr]
+        if len(stale) == len(read):
+            read.clear()
+        else:
+            for key in stale:
+                del read[key]
 
     # _to thread
     def get(self, ctr):
