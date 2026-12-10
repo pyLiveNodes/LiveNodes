@@ -371,3 +371,71 @@ def test_teardown_after_a_failed_start_does_not_wait_out_timeouts(monkeypatch):
     start = time.monotonic()
     graph.stop_all()
     assert time.monotonic() - start < 10
+
+
+def test_clean_stop_of_an_endless_run_is_not_a_lost_host(hosts):
+    """Stopping (timeout, Ctrl-C, LN-Studio's Back) races the sessions closing their connections: that
+    must never be reported as a lost host."""
+    for _ in range(3):
+        counter = dn.Dist_counter(name='Endless', n=-1, delay=0.002, compute_on='h1@')
+        square = dn.Dist_square(name='Square', compute_on='h2@1:1')
+        square.add_input(counter, emit_port=counter.ports_out.data, recv_port=square.ports_in.data)
+        collect = dn.Dist_collect(name='Collect', compute_on='local@')
+        collect.add_input(square, emit_port=square.ports_out.data, recv_port=collect.ports_in.data)
+        graph = Graph(start_node=counter)
+        graph.run_in_script(timeout=2, distributed=CFG)  # raises RemoteHostLost on a reported loss
+        assert graph.errors == []
+        assert len(collect.results()) > 0
+    counter = dn.Dist_counter(name='Endless', n=-1, delay=0.002, compute_on='h2@')
+    collect = dn.Dist_collect(name='Collect', compute_on='local@')
+    collect.add_input(counter, emit_port=counter.ports_out.data, recv_port=collect.ports_in.data)
+    graph = Graph(start_node=counter)
+    graph.start_all(distributed=CFG)
+    assert collect.got_one.wait(20)
+    graph.stop_all()
+    assert graph.errors == []
+
+
+def test_node_forking_its_own_child_on_a_host(hosts):
+    """The session's fork protection must only touch its own computer processes, not processes that
+    nodes fork in turn."""
+    counter = dn.Dist_counter(name='Count', n=4, compute_on='h1@1:1')
+    forker = dn.Dist_forker(name='Forker', compute_on='h1@1:1')
+    forker.add_input(counter, emit_port=counter.ports_out.data, recv_port=forker.ports_in.data)
+    collect = dn.Dist_collect(name='Collect', compute_on='local@')
+    collect.add_input(forker, emit_port=forker.ports_out.data, recv_port=collect.ports_in.data)
+    graph = Graph(start_node=counter)
+    assert _run(graph)
+    assert collect.results() == [0, 1, 4, 9]
+
+
+@pytest.mark.parametrize('how', ['kill', 'freeze'])
+def test_forked_local_sender_exits_promptly_when_its_host_is_lost(registry, how):
+    """A starting-machine node in its own (forked) process sends to a host that disappears (with the
+    socket buffers full): stopping must not wait out send timeouts in that process."""
+    doomed = Host('doomedfork', registry)
+    try:
+        blob = dn.Dist_blob(name='Blob', compute_on='local@2:1')
+        drop = dn.Dist_drop(name='Drop', compute_on='doomedfork@')
+        drop.add_input(blob, emit_port=blob.ports_out.blob, recv_port=drop.ports_in.blob)
+        graph = Graph(start_node=blob)
+
+        def kill_later():
+            time.sleep(3)
+            getattr(doomed, how)()
+        killer = threading.Thread(target=kill_later, daemon=True)
+        killer.start()
+        start = time.monotonic()
+        with pytest.raises(RemoteHostLost, match='doomedfork'):
+            graph.run_in_script(timeout=60, distributed=CFG)
+        elapsed = time.monotonic() - start
+        killer.join(5)
+        assert elapsed < 25, f'took {elapsed:.1f}s'
+        import multiprocessing as mp
+        deadline = time.monotonic() + 5
+        while mp.active_children() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not mp.active_children()
+        assert time.monotonic() - start < 25
+    finally:
+        doomed.kill()

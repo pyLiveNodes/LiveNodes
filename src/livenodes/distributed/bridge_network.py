@@ -5,6 +5,7 @@ import encodings.idna  # noqa: F401
 import logging
 import os
 import socket
+import ssl
 import threading
 import time
 import weakref
@@ -27,6 +28,8 @@ _HARD_LIMIT_FACTOR = 4
 _STOP = object()
 # connections that may be authenticating at once on a receiving bridge
 _MAX_PENDING_HANDSHAKES = 8
+# a sender interrupted by a stop request gets this long at process exit to get its last frames out
+_INTERRUPT_GRACE = 1.0
 
 
 def data_context(bridge_id):
@@ -151,12 +154,22 @@ class Bridge_network(Bridge_stream):
             state['bytes'] = 0
             self._cond.notify_all()
             _wake_writable(state)
-        sock = self._sock_holder[0]
+            # read under the lock: the feeder publishes a new socket under it and then checks 'broken'
+            sock = self._sock_holder[0]
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def interrupt_send(self):
+        """The sending node was stopped on request (not finished): stop retrying to connect, and at
+        process exit wait at most _INTERRUPT_GRACE for the feeder (the receiving host may be frozen)."""
+        if self.mode != 'send':
+            return
+        with self._cond:
+            self._state['interrupted'] = True
+            self._cond.notify_all()
 
     # === sender ======================================================================================
     def ready_send(self):
@@ -204,6 +217,8 @@ class Bridge_network(Bridge_stream):
         while feeder.is_alive():
             feeder.join(0.05)
             if state['broken']:
+                return
+            if state['interrupted'] and time.monotonic() - start > _INTERRUPT_GRACE:
                 return
             if time.monotonic() - max(state['progress'], start) > send_timeout:
                 logger.error('Bridge_network: receiver stopped reading, dropping unsent items at exit')
@@ -401,7 +416,10 @@ class Bridge_network(Bridge_stream):
         accept_task = None
 
         async def _handshake(sock, addr):
-            protocol = _ReceiverProtocol(self, loop)
+            # the protocol claims `won` itself, at the moment it authenticates: only the first connection
+            # to authenticate becomes the bridge's connection (forwards frames, reports its loss)
+            protocol = _ReceiverProtocol(self, loop, won)
+            protocol.sock = sock
             transport = None
             timeout = max(0.01, min(limits.handshake_timeout, deadline - time.monotonic()))
             holder = []
@@ -417,17 +435,19 @@ class Bridge_network(Bridge_stream):
                 finally:
                     transport = holder[0] if holder else protocol.transport
             except asyncio.CancelledError:
-                _drop(transport, sock)
+                if not _is_winner(won, protocol):
+                    _drop(transport, sock)
                 raise
             except Exception as err:
+                if _is_winner(won, protocol):
+                    # authenticated (and won) just as the timeout hit: keep it
+                    return
                 # keep listening: a stray or hostile connection must not take the bridge down
                 logger.warning(f'{self}: rejected connection from {addr[0]}: {err!r}')
                 _drop(transport, sock)
                 return
-            if won.done():
+            if not _is_winner(won, protocol):
                 _drop(transport, sock)
-            else:
-                won.set_result((transport, sock))
 
         try:
             while not won.done():
@@ -451,6 +471,11 @@ class Bridge_network(Bridge_stream):
                         return
                     wire.configure_socket(sock)
                     handshakes.add(asyncio.ensure_future(_handshake(sock, addr)))
+        except BaseException:
+            # cancelled (the node stopped): a connection that won but is not taken over must not stay open
+            if won.done() and not won.cancelled():
+                won.result().transport.abort()
+            raise
         finally:
             if accept_task is not None:
                 accept_task.cancel()
@@ -458,7 +483,8 @@ class Bridge_network(Bridge_stream):
                 task.cancel()
             if handshakes or accept_task is not None:
                 await asyncio.gather(*handshakes, *([accept_task] if accept_task else []), return_exceptions=True)
-        transport, sock = won.result()
+        protocol = won.result()
+        transport, sock = protocol.transport, protocol.sock
         self._connected = True
         self._transport = transport
         self._raw_sock = sock
@@ -490,6 +516,10 @@ class Bridge_network(Bridge_stream):
             self._waiter = None
 
 
+def _is_winner(won, protocol):
+    return won.done() and not won.cancelled() and won.result() is protocol
+
+
 def _drop(transport, sock):
     if transport is not None:
         transport.abort()
@@ -501,8 +531,10 @@ def _drop(transport, sock):
 
 
 class _ReceiverProtocol(asyncio.Protocol):
-    def __init__(self, bridge, loop):
+    def __init__(self, bridge, loop, won):
         self.bridge = bridge
+        self.won = won
+        self.sock = None
         self.transport = None
         self.buf = bytearray()
         self.authed = loop.create_future()
@@ -565,6 +597,10 @@ class _ReceiverProtocol(asyncio.Protocol):
         except auth.AuthError as err:
             self.transport.write(wire.frame(wire.ERROR, str(err).encode()))
             raise
+        if self.won.done():
+            # another connection authenticated first: this one never becomes the bridge's connection
+            raise auth.AuthError('another connection authenticated first')
+        self.won.set_result(self)
         self.transport.write(wire.frame(wire.AUTH_OK, ok))
         self._authed = True
         self.authed.set_result(True)
@@ -588,8 +624,9 @@ class _ReceiverProtocol(asyncio.Protocol):
 def _new_state():
     # 'bytes': encoded bytes waiting in the outbox; 'wakers': (loop, asyncio.Event) of the tasks waiting in
     # wait_writable (guarded by the bridge's condition); 'progress': last time the feeder got data out
+    # 'interrupted': the node was stopped on request (see interrupt_send)
     return {'broken': False, 'progress': time.monotonic(), 'error_logged': set(), 'bytes': 0, 'wakers': set(),
-            'dropped': 0}
+            'dropped': 0, 'interrupted': False}
 
 
 def _wake_writable(state):
@@ -611,19 +648,30 @@ def _feed(cond, outbox, state, sock_holder, peer, key, context, limits, name, pe
     try:
         deadline = time.monotonic() + limits.connect_timeout
         tls_ctx = auth.client_tls_context()
+        def _publish(raw):
+            # abort() reads the socket under the same lock: either it sees this socket, or we see 'broken'
+            with cond:
+                sock_holder[0] = raw
+                broken = state['broken'] or state['interrupted']
+            if broken:
+                try:
+                    raw.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
         while True:
-            if state['broken']:
+            if state['broken'] or state['interrupted']:
                 return
             try:
                 # the receiver answers once its computer started (it accepts in its event loop): wait for
                 # the challenge up to the connect deadline. The socket is published right away, so abort()
                 # can interrupt a connect/handshake that hangs (a frozen host).
                 timeout = max(limits.handshake_timeout, deadline - time.monotonic())
-                sock = auth.connect(peer[0], peer[1], key, context, timeout, tls_ctx,
-                                    on_socket=lambda raw: sock_holder.__setitem__(0, raw),
+                sock = auth.connect(peer[0], peer[1], key, context, timeout, tls_ctx, on_socket=_publish,
                                     tcp_timeout=min(1.0, timeout))
                 break
-            except auth.AuthError:
+            except (auth.AuthError, ssl.SSLError):
+                # wrong token / TLS setup: retrying won't help
                 raise
             except OSError:
                 if time.monotonic() >= deadline:

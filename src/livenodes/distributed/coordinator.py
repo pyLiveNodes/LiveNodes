@@ -52,6 +52,25 @@ class DistributedConfig:
         raise TypeError(f'distributed must be True, a dict or DistributedConfig, got {arg!r}')
 
 
+def consumed_log_level(log):
+    """The lowest level a record of ``log`` must have to reach any handler. Front ends often set the logger
+    (or root) to DEBUG and filter in their handlers (LN-Studio does): forwarding the logger's own level
+    would make remote nodes produce, and ship over the network, debug output nobody shows."""
+    effective = log.getEffectiveLevel()
+    levels = []
+    current = log
+    while current is not None:
+        for handler in current.handlers:
+            levels.append(max(handler.level, effective))
+        if not current.propagate:
+            break
+        current = current.parent
+    if not levels:
+        # logging's last resort handler (WARNING)
+        return max(effective, logging.lastResort.level if logging.lastResort else logging.WARNING)
+    return min(levels)
+
+
 def env_default():
     return os.environ.get('LIVENODES_DISTRIBUTED', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
@@ -103,7 +122,6 @@ def connect_hosts(cfg, key, limits):
     """Discover candidates and fetch their capabilities (authenticated) -> ([RemoteHost], {alias: reason})"""
     entries = discovery.candidates(hosts=cfg.hosts, lan=cfg.lan, timeout=cfg.discovery_timeout,
                                    udp_targets=cfg.udp_targets, udp_port=cfg.udp_port)
-    hosts, unavailable = [], {}
 
     def fetch(entry):
         try:
@@ -116,7 +134,16 @@ def connect_hosts(cfg, key, limits):
             results = list(pool.map(fetch, entries))
     else:
         results = []
-    seen = set()
+    hosts, unavailable = select_hosts(results)
+    return hosts, unavailable
+
+
+def select_hosts(results):
+    """[(entry, caps or None, error or None)] -> ([RemoteHost], {alias: reason}). One host per id it
+    reported after authenticating (a host found under its loopback and its LAN address: the LAN one, so
+    other hosts can reach it too). Aliases of failed entries never shadow an authenticated host (a spoofed
+    discovery reply may claim a real host's name or id)."""
+    by_id, order, unavailable = {}, [], {}
     for entry, caps, err in results:
         label = entry.name or entry.endpoint
         if err is not None:
@@ -132,10 +159,18 @@ def connect_hosts(cfg, key, limits):
             unavailable[label] = reason
             continue
         host_id = caps.get('id') or entry.endpoint
-        if host_id in seen:
-            continue
-        seen.add(host_id)
-        hosts.append(RemoteHost(entry=entry, caps=caps, key=host_id))
+        known = by_id.get(host_id)
+        if known is None:
+            by_id[host_id] = RemoteHost(entry=entry, caps=caps, key=host_id)
+            order.append(host_id)
+        elif discovery.is_loopback(known.entry.address) and not discovery.is_loopback(entry.address):
+            known.entry = entry
+    hosts = [by_id[h] for h in order]
+    usable = set()
+    for host in hosts:
+        usable |= host.aliases()
+    for alias in usable:
+        unavailable.pop(alias, None)
     return hosts, unavailable
 
 
@@ -315,7 +350,7 @@ class DistributedRun:
                     remote_senders[he].append((bid, hr))
 
         # phase 1: every host builds its nodes and receivers, and reports the receivers' ports
-        log_level = logger.getEffectiveLevel()
+        log_level = consumed_log_level(logger)
         for hk, remote in sessions.items():
             spec = specs[hk]
             draw_forward = [name for name in remote.views]

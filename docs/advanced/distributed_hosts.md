@@ -26,7 +26,7 @@ livenodes run graph.yml --distributed       # or graph.start_all(distributed=Tru
 
 ## Discovery
 
-Three sources, merged and de-duplicated by address and port:
+Three sources, merged by address and port:
 
 1. **Local registry** (always): every daemon writes `<runtime dir>/livenodes/hosts/<name>-<pid>.json`
    (name, address, port, pid; directory mode 0700) and removes it at exit. Finds hosts on the same
@@ -49,6 +49,12 @@ unauthenticated. They are: protocol and livenodes version, Python version, platf
 display is available (`DISPLAY`/`WAYLAND_DISPLAY` on Linux, always on macOS/Windows), and the installed
 node classes with their distribution name and version (read from the `livenodes.nodes` entry points
 without importing them, plus classes registered by `--import` modules).
+
+Discovery replies are unauthenticated, so their name and id are only hints: before authenticating, the
+coordinator merges entries only when they have the same address and port (never by the claimed id, so a
+spoofed reply can't hide a real host). After authenticating it de-duplicates by the id the host reports
+over the authenticated connection (one host reached through loopback and a LAN address is used once,
+through the non-loopback address).
 
 ## Placement
 
@@ -180,7 +186,12 @@ the same way:
   END_OF_STREAM frames end the receivers, downstream nodes finish, sessions report `finished`.
 - Logs: the session forwards `livenodes` log records (at or above the coordinator's level, including
   those from its computer processes) as `log` events; the coordinator re-logs them prefixed with the host
-  name. Node errors therefore show up on the starting machine.
+  name. Node errors therefore show up on the starting machine. The level sent to hosts is the lowest
+  level something on the starting machine would actually output (the logger's level and those of the
+  handlers its records reach), so a DEBUG logger behind an INFO handler doesn't pull DEBUG traffic over
+  the network.
+- A clean stop is not a host loss: the coordinator marks the teardown before it sends `stop` or `close`,
+  so a session that exits (and closes its connection) during that time doesn't fail the run.
 - Host loss (control connection closed or heartbeat timeout before the session reported `finished`): the
   run is marked failed, `graph.errors` gets a message naming the host, `Graph.is_finished()` and
   `join_all()` return right away (even if other nodes would run forever), `run_in_script` raises
@@ -190,10 +201,18 @@ the same way:
   `finished` is normal (logged at info level).
 - Coordinator loss: a session whose control connection breaks stops and closes its computers and exits.
   Its forked computer processes don't hold the control socket (closed after fork) and, on Linux, die with
-  the session (`PR_SET_PDEATHSIG`), so no orphaned runs are left on hosts.
+  the session (`PR_SET_PDEATHSIG`), so no orphaned runs are left on hosts. This applies only to the
+  session's direct children: processes a node forks in turn are left alone (everything the after-fork
+  hook needs is resolved before forking). On the starting machine, processes forked from the coordinator
+  close their copies of the control sockets right after the fork.
 - A failed start (prepare/connect/setup on any host) tears down everything opened so far. Computers that
   were set up but never started stop right away (the stop is requested before the start signal is
-  released), and one computer failing to stop or close doesn't keep the others (or the sessions) open.
+  released), computers whose setup failed are cleaned up without the stop/close handshakes, and one
+  computer failing to stop or close doesn't keep the others (or the sessions) open.
+- Exit with a frozen or killed host: a node's process (on the starting machine or in a session) asks its
+  network senders to give up once the node stopped; they then flush for at most 1 s instead of waiting
+  out the send timeout, and a sender still trying to connect stops. A session's close drops any
+  connection still left.
 
 ## Security and trust model
 
@@ -375,3 +394,21 @@ Not adopted (and why):
 - End-to-end tests for pickle negotiation and for producer back-pressure through a whole graph: the
   per-bridge pickle gating and the bridge/`wait_writable` back-pressure are covered by unit tests;
   whole-graph versions would add slow tests for little extra coverage.
+
+## Code review round 2 (Neon) and what changed
+
+- A clean stop raced into `RemoteHostLost` when a session exited before the coordinator saw its reply:
+  the coordinator now marks the teardown before sending `stop`/`close` (pending requests are still woken).
+- The fork guard in sessions killed processes forked by nodes and imported `ctypes` in the after-fork
+  hook; it now acts only in direct children and resolves everything before forking.
+- Discovery: an unauthenticated reply could reuse a real host's id and hide it; see Discovery.
+- A computer whose `setup()` failed waited 60 s at teardown for handshakes its child never answers.
+- Exit hangs with a frozen or killed host (session close, forked starting-machine senders, a stop
+  requested before start, the connect retry loop, abort vs. a socket being published); see Lifecycle.
+- Concurrent receiver handshakes: only the connection that authenticated first forwards data or reports
+  a loss, also when the accept is cancelled.
+- Processes forked from the coordinator inherited the control sockets; the log level forwarded to hosts
+  ignored handler levels.
+- Nits: handshake sends use the remaining deadline; a TLS error while connecting is not retried.
+- Found while testing: a session logged its own clean close as a lost coordinator connection.
+- Not adopted: hardening against LAN floods (out of scope of the trust model, see Security).

@@ -163,13 +163,20 @@ def check_auth_ok(key, context, nonce_s, nonce_c, payload):
 
 # --- blocking handshakes --------------------------------------------------------------------------
 # ``timeout`` bounds the whole handshake (a peer trickling bytes can't hold a connection open longer)
+def _send_within(sock, data, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout('handshake deadline passed')
+    sock.settimeout(remaining)
+    sock.sendall(data)
+
+
 def server_handshake(sock, key, context, timeout, deadline=None):
     """Run the server side on a connected blocking socket (raises AuthError / ConnectionError)."""
     if deadline is None:
         deadline = time.monotonic() + timeout
-    sock.settimeout(timeout)
     nonce_s, challenge = make_challenge()
-    sock.sendall(wire.frame(wire.CHALLENGE, challenge))
+    _send_within(sock, wire.frame(wire.CHALLENGE, challenge), deadline)
     ftype, payload = wire.recv_frame(sock, wire.PRE_AUTH_MAX_FRAME, deadline)
     if ftype != wire.AUTH:
         raise AuthError(f'expected AUTH, got {wire.FRAME_NAMES.get(ftype, ftype)}')
@@ -177,27 +184,26 @@ def server_handshake(sock, key, context, timeout, deadline=None):
         ok = check_auth(key, context, nonce_s, payload)
     except AuthError as err:
         try:
-            sock.sendall(wire.frame(wire.ERROR, str(err).encode()))
+            _send_within(sock, wire.frame(wire.ERROR, str(err).encode()), deadline)
         except OSError:
             pass
         # slow down guessing a little
         time.sleep(0.1)
         raise
-    sock.sendall(wire.frame(wire.AUTH_OK, ok))
+    _send_within(sock, wire.frame(wire.AUTH_OK, ok), deadline)
     sock.settimeout(None)
 
 
 def client_handshake(sock, key, context, timeout, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + timeout
-    sock.settimeout(timeout)
     ftype, payload = wire.recv_frame(sock, wire.PRE_AUTH_MAX_FRAME, deadline)
     if ftype == wire.ERROR:
         raise AuthError(bytes(payload).decode('utf-8', 'replace'))
     if ftype != wire.CHALLENGE:
         raise AuthError(f'expected CHALLENGE, got {wire.FRAME_NAMES.get(ftype, ftype)}')
     nonce_c, nonce_s, auth = answer_challenge(key, context, payload)
-    sock.sendall(wire.frame(wire.AUTH, auth))
+    _send_within(sock, wire.frame(wire.AUTH, auth), deadline)
     ftype, payload = wire.recv_frame(sock, wire.PRE_AUTH_MAX_FRAME, deadline)
     if ftype == wire.ERROR:
         raise AuthError(bytes(payload).decode('utf-8', 'replace'))

@@ -60,9 +60,14 @@ def child_main(location, successor, successor_args,
     
     # wait for start signal
     with EventHandshakeChild(*start_event):
-        log.info('Starting Computers')
-        for proc in computers:
-            proc.start()
+        if stop_event[0].is_set():
+            # stop requested before the start (see Processor_base.stop): the sub-computers aren't started,
+            # stopping them below releases them without starting their nodes
+            log.info('Stop requested before start: not starting the computers')
+        else:
+            log.info('Starting Computers')
+            for proc in computers:
+                proc.start()
     
     # wait on stop_request or all finish
     # Check the computers first, so finished ones don't wait out a poll interval. The interval is short
@@ -215,8 +220,8 @@ class Processor_base(Logger):
 
     def stop(self):
         """Signal worker to stop and wait for thread/process to exit via handshake."""
-        if self.evts_stop is None:
-            # never set up (or closed already): nothing runs
+        if self.evts_stop is None or self.phase == 'new':
+            # never set up, setup failed (the worker was killed then), or closed already: nothing to stop
             return
         if self.phase == 'ready':
             # set up but never started (a start that failed elsewhere): the worker waits for the start
@@ -236,8 +241,11 @@ class Processor_base(Logger):
         self.info(f'Closing worker {self.worker.name if self.worker else "None"} with timeout {self.stop_timeout}')
         if self.evts_close is not None and self.phase == 'ready':
             self.stop()
+        if self.phase == 'new' and self.worker is not None:
+            # setup failed (e.g. the worker never got ready): no handshake to wait for, just make sure it's gone
+            self._kill_worker()
         # signal the child to exit
-        if self.evts_close is not None:
+        if self.evts_close is not None and self.phase != 'new':
             try:
                 with EventHandshakeParent(*self.evts_close):
                     self.info('Worker close handshake complete')

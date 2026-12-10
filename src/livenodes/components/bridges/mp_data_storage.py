@@ -42,6 +42,13 @@ class Multiprocessing_Data_Storage(Logger):
             b.start_send()
 
     # _from thread
+    def interrupt_sending(self):
+        """The node was stopped on request: network output bridges stop retrying and don't hold up the
+        process exit to deliver what is left (see Bridge_network.interrupt_send)."""
+        for b in self._net_out:
+            b.interrupt_send()
+
+    # _from thread
     def congested(self):
         return any(b.congested() for b in self._net_out)
 

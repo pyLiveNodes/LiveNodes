@@ -2,8 +2,10 @@
 graph that runs in a session on another host, driven over the session's control connection."""
 import itertools
 import logging
+import os
 import threading
 import time
+import weakref
 
 from livenodes.components.node_logger import Logger
 
@@ -18,6 +20,26 @@ class RemoteError(RuntimeError):
 
 class HostLost(RemoteError):
     pass
+
+
+# control sockets of this (coordinator) process: computer processes forked from it close their copies, so
+# a killed coordinator shows up as a closed connection at the sessions at once (not after the heartbeat
+# timeout). One hook for the process, the set only holds live sockets.
+_CONTROL_SOCKETS = weakref.WeakSet()
+
+
+def _close_control_sockets_in_child():
+    for sock in list(_CONTROL_SOCKETS):
+        try:
+            # detach first: the child's socket object must not close the fd number again later
+            os.close(sock.detach())
+        except OSError:
+            pass
+    _CONTROL_SOCKETS.clear()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_close_control_sockets_in_child)
 
 
 class Processor_remote(Logger):
@@ -37,9 +59,13 @@ class Processor_remote(Logger):
         self.lost = None
         self._finished = threading.Event()
         self._finished_by_session = False
+        # set before stop/close are requested: the session closing the connection then is expected
+        self._stopping = False
         self._closing = False
         self._closed = False
         self._ids = itertools.count(1)
+        # the plain socket below a TLS connection (see auth.TLSSocket)
+        _CONTROL_SOCKETS.add(getattr(conn.sock, 'sock', conn.sock))
         self._pending = {}
         self._lock = threading.Lock()
         self._draw_errors = set()
@@ -129,9 +155,14 @@ class Processor_remote(Logger):
             time.sleep(self.limits.heartbeat_interval)
 
     def _connection_ended(self, err):
-        if self._closing:
-            return
-        if self._finished_by_session:
+        if self._closing or self._stopping:
+            # teardown: the session closes the connection after answering close (or died while being
+            # stopped): not a lost host. Requests still waiting must not wait out their timeouts.
+            logger.info(f"host '{self.host.name}' connection ended during teardown ({err!r})")
+            with self._lock:
+                if self.lost is None:
+                    self.lost = f"host '{self.host.name}' disconnected"
+        elif self._finished_by_session:
             # all nodes there finished already: nothing is lost, but nothing can be stopped/closed either
             logger.info(f"host '{self.host.name}' closed the connection after its nodes finished ({err!r})")
             self._closed = True
@@ -168,6 +199,7 @@ class Processor_remote(Logger):
         self._finished.wait(timeout)
 
     def stop(self):
+        self._stopping = True
         if self.lost is not None:
             return
         try:
@@ -178,6 +210,8 @@ class Processor_remote(Logger):
     def close(self):
         if self._closed:
             return
+        self._stopping = True
+        self._closing = True
         if self.lost is None:
             try:
                 self.request('close', self.close_timeout)

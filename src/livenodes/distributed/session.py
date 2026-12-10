@@ -230,6 +230,9 @@ class Session:
             except Exception as err:
                 logger.error(f'session {self.name}: {op} failed: {err!r}\n{traceback.format_exc()}')
                 reply = {'op': 'reply', 'id': msg.get('id'), 'ok': False, 'error': f'{type(err).__name__}: {err}'}
+            if op == 'close':
+                # the coordinator hangs up once it has the reply: that is not a lost connection
+                self.closed = True
             try:
                 self.conn.send_control(reply)
             except Exception:
@@ -401,6 +404,13 @@ class Session:
         finally:
             self.computers = []
             self.draw_views = {}
+            # whatever is left of this process's network connections (e.g. a sender stuck on a frozen peer):
+            # drop them now, so the session exits without waiting out send timeouts
+            for bridge in self.all_bridges:
+                try:
+                    bridge.abort()
+                except Exception:
+                    pass
             if self.display is not None:
                 self.display.close()
                 self.display = None
@@ -412,31 +422,60 @@ def _keep_shm(*args):
     pass
 
 
-def _protect_forks(control_sock):
-    """Computer processes forked from here: close their copy of the control connection (only the session
-    may hold it, so a dead session shows up as a closed connection at the coordinator), and on Linux let
-    them die with the session instead of running on as orphans."""
-    # the plain socket below a TLS connection (see auth.TLSSocket)
-    raw_sock = getattr(control_sock, 'sock', control_sock)
-    session_pid = os.getpid()
+# what forked computer processes of the session do right after the fork (see _protect_forks). The hook is
+# registered once per process; it acts only in direct children of the session: it clears 'active' in the
+# child, so processes forked by a node in turn (grandchildren) are left alone.
+_FORK_GUARD = {'active': False, 'raw_sock': None, 'session_pid': None, 'prctl': None, 'sigkill': None}
 
-    def after_in_child():
+
+def _resolve_prctl():
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl
+    except Exception:
+        return None
+
+
+def _guard_session_child():
+    guard = _FORK_GUARD
+    if not guard['active']:
+        return
+    guard['active'] = False
+    raw_sock = guard['raw_sock']
+    if raw_sock is not None:
         try:
             # detach first: the child's copy of the socket object must not close the fd number again later
             os.close(raw_sock.detach())
         except OSError:
             pass
-        if sys.platform.startswith('linux'):
-            try:
-                import ctypes
-                import signal
-                ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
-            except Exception:
-                pass
-            if os.getppid() != session_pid:
-                # the session died while forking (before the death signal was set up)
-                os._exit(1)
-    os.register_at_fork(after_in_child=after_in_child)
+    prctl = guard['prctl']
+    if prctl is not None:
+        try:
+            prctl(1, guard['sigkill'])  # PR_SET_PDEATHSIG
+        except Exception:
+            pass
+        if os.getppid() != guard['session_pid']:
+            # the session died while forking (before the death signal was set up)
+            os._exit(1)
+
+
+_fork_hook_registered = False
+
+
+def _protect_forks(control_sock):
+    """Computer processes forked from here: close their copy of the control connection (only the session
+    may hold it, so a dead session shows up as a closed connection at the coordinator), and on Linux let
+    them die with the session instead of running on as orphans. Everything the hook needs is resolved
+    here, not after the fork."""
+    global _fork_hook_registered
+    import signal
+    _FORK_GUARD.update(active=True, raw_sock=getattr(control_sock, 'sock', control_sock), session_pid=os.getpid(),
+                       prctl=_resolve_prctl(), sigkill=signal.SIGKILL)
+    if not _fork_hook_registered:
+        os.register_at_fork(after_in_child=_guard_session_child)
+        _fork_hook_registered = True
 
 
 class RemoteDisplay:

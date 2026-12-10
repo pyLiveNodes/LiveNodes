@@ -27,6 +27,18 @@ class Ports_int(Ports_collection):
     data: Port_Int = Port_Int('Data')
 
 
+class Port_Blob(Port):
+    example_values = [b'x']
+
+    @classmethod
+    def check_value(cls, value):
+        return isinstance(value, bytes), f'Should be bytes, got {type(value)}'
+
+
+class Ports_blob(Ports_collection):
+    blob: Port_Blob = Port_Blob('Blob')
+
+
 @registry.nodes.decorator
 class Dist_counter(Producer):
     ports_out = Ports_int()
@@ -72,6 +84,30 @@ class Dist_fail_at(Node):
         if data == self.at:
             raise ValueError(f'dist test failure at {data} on pid {os.getpid()}')
         return self.ret(data=data)
+
+
+def _square_into(value, out):
+    out.put(value * value)
+
+
+@registry.nodes.decorator
+class Dist_forker(Node):
+    """Squares each value in a child process it forks itself (a node using multiprocessing)."""
+    ports_in = Ports_int()
+    ports_out = Ports_int()
+
+    def process(self, data, **kwargs):
+        ctx = mp.get_context('fork')
+        out = ctx.Queue()
+        child = ctx.Process(target=_square_into, args=(data, out))
+        child.start()
+        try:
+            value = out.get(timeout=20)
+        finally:
+            child.join(5)
+            out.close()
+            out.join_thread()
+        return self.ret(data=value)
 
 
 @registry.nodes.decorator
@@ -132,3 +168,30 @@ class Dist_draw_mpl(View_MPL):
                 f.write(f'{value} {os.getpid()}\n')
             return [line]
         return update
+
+
+@registry.nodes.decorator
+class Dist_blob(Producer):
+    """Endless big items (fills socket buffers quickly)."""
+    ports_out = Ports_blob()
+
+    def __init__(self, name='Blob', size=1 << 18, **kwargs):
+        super().__init__(name, **kwargs)
+        self.size = size
+
+    def _settings(self):
+        return {'name': self.name, 'size': self.size}
+
+    def _run(self):
+        blob = b'b' * self.size
+        while True:
+            yield self.ret(blob=blob)
+
+
+@registry.nodes.decorator
+class Dist_drop(Node):
+    ports_in = Ports_blob()
+    ports_out = Ports_none()
+
+    def process(self, blob, **kwargs):
+        pass

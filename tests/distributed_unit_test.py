@@ -231,14 +231,34 @@ def test_udp_responder_ignores_short_requests():
         responder.stop()
 
 
-def test_merge_prefers_lan_address_and_dedupes_by_id():
+def test_merge_dedupes_by_endpoint_only():
     entries = [discovery.HostEntry('127.0.0.1', 47810, 'a', 'id-a', ['registry']),
                discovery.HostEntry('192.168.1.5', 47810, 'a', 'id-a', ['udp']),
                discovery.parse_host_spec('192.168.1.5:47810'),
                discovery.parse_host_spec('10.0.0.1')]
     merged = discovery.merge(entries)
-    assert [(e.address, e.port) for e in merged] == [('192.168.1.5', 47810), ('10.0.0.1', 47810)]
-    assert set(merged[0].sources) == {'registry', 'udp', 'explicit'}
+    # the self-claimed id doesn't merge entries (that happens after authentication, see select_hosts)
+    assert [(e.address, e.port) for e in merged] == [('127.0.0.1', 47810), ('192.168.1.5', 47810),
+                                                       ('10.0.0.1', 47810)]
+    assert set(merged[1].sources) == {'udp', 'explicit'}
+
+
+def test_spoofed_discovery_reply_does_not_eclipse_a_real_host():
+    from livenodes.distributed.coordinator import select_hosts
+    caps = {'protocol': wire.PROTOCOL_VERSION, 'id': 'id-real', 'name': 'lab'}
+    real_lo = discovery.HostEntry('127.0.0.1', 5000, 'lab', 'id-real', ['registry'])
+    real_lan = discovery.HostEntry('192.168.1.5', 5000, 'lab', 'id-real', ['udp'])
+    # a spoofed UDP reply claiming the real host's name and id, pointing elsewhere
+    spoof = discovery.HostEntry('192.168.1.66', 6000, 'lab', 'id-real', ['udp'])
+    merged = discovery.merge([real_lo, spoof, real_lan])
+    assert len(merged) == 3
+    results = [(real_lo, caps, None), (spoof, None, auth.AuthError('authentication failed (wrong token?)')),
+               (real_lan, dict(caps), None)]
+    hosts, unavailable = select_hosts(results)
+    assert len(hosts) == 1
+    assert (hosts[0].address, hosts[0].port) == ('192.168.1.5', 5000)  # the LAN address of the real host
+    assert 'lab' not in unavailable and 'id-real' not in unavailable
+    assert '192.168.1.66:6000' in unavailable
 
 
 # === placement =======================================================================================
@@ -830,3 +850,25 @@ def test_stop_recv_from_another_thread():
         assert send._state['broken']
     finally:
         lp.close()
+
+
+def test_failed_setup_teardown_does_not_wait_for_handshakes():
+    """A computer whose worker never got ready: stop/close must not wait out their timeouts."""
+    from livenodes.components.computer.cmp_process import Processor_process, MP_CTX
+
+    class NeverReady(Processor_process):
+        def _make_events(self, **kwargs):
+            super()._make_events(ready_timeout=0.5)
+
+        def _make_worker(self, args, name):
+            return MP_CTX.Process(target=time.sleep, args=(60,), name=name)
+
+    cmp = NeverReady(location='9', successor_args=([], {}))
+    with pytest.raises(RuntimeError, match='ready'):
+        cmp.setup()
+    assert cmp.phase == 'new'
+    start = time.monotonic()
+    cmp.stop()
+    cmp.close()
+    assert time.monotonic() - start < 3
+    assert cmp.worker is None

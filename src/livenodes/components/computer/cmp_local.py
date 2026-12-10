@@ -39,9 +39,14 @@ def local_child_main(location, successor, successor_args,
 
     # wait until start
     with EventHandshakeChild(*start_event):
-        log.info('Starting Nodes')
-        for node in nodes:
-            node.start()
+        if stop_event[0].is_set():
+            # the stop was requested before the start (teardown of a start that failed elsewhere): don't
+            # start the nodes at all, only stop them below
+            log.info('Stop requested before start: not starting the nodes')
+        else:
+            log.info('Starting Nodes')
+            for node in nodes:
+                node.start()
         
     stop_request, stop_complete, stop_timeout = stop_event
     close_request, close_complete, close_timeout = close_event
@@ -62,6 +67,12 @@ def local_child_main(location, successor, successor_args,
                     node.stop()
                 except Exception:
                     log.exception(f"Error stopping node {node}")
+            # stopped on request: network senders don't wait at this process's exit to deliver the rest
+            # (the receiving host may be frozen)
+            for node in nodes:
+                data_storage = getattr(node, 'data_storage', None)
+                if data_storage is not None and data_storage._net_out:
+                    data_storage.interrupt_sending()
             # give the nodes some time to stop gracefully
             # not sure if we even need a timeout here, as the nodes are not stopped asynchronously
             # await asyncio.sleep(stop_timeout)

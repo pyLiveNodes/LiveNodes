@@ -238,22 +238,19 @@ def candidates(hosts=None, lan=True, timeout=0.5, udp_targets=('255.255.255.255'
 
 
 def merge(entries):
-    by_key = {}
+    """De-duplicate by endpoint (address:port) only. The id in registry files and UDP replies is
+    self-claimed and unauthenticated: merging by it would let a spoofed reply that reuses a real host's id
+    replace that host's address. Entries of one host under several addresses (loopback and LAN) are
+    merged after authentication, by the id the host reports there (see coordinator.connect_hosts)."""
+    by_endpoint = {}
     order = []
     for entry in entries:
-        key = entry.id or entry.endpoint
-        known = by_key.get(key) or (by_key.get(entry.endpoint) if entry.id else None)
+        known = by_endpoint.get(entry.endpoint)
         if known is None:
-            by_key[key] = entry
-            by_key[entry.endpoint] = entry
+            by_endpoint[entry.endpoint] = entry
             order.append(entry)
             continue
         known.sources = list(dict.fromkeys(known.sources + entry.sources))
         known.name = known.name or entry.name
         known.id = known.id or entry.id
-        if is_loopback(known.address) and not is_loopback(entry.address):
-            known.address, known.port = entry.address, entry.port
-        by_key[entry.endpoint] = known
-        if entry.id:
-            by_key[entry.id] = known
     return order
