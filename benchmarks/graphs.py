@@ -2,9 +2,10 @@
 
 Every scenario builds a fresh graph, runs it to completion and checks the result at the sink (count,
 ctr ordering and a checksum), so a "fast" run that drops or reorders messages fails loudly instead of
-looking good. The graphs are also used by tests/benchmark_graphs_test.py with small sizes.
+looking good. The graphs are also used by tests/hot_path_test.py with small sizes.
 """
 import multiprocessing as mp
+import resource
 import time
 
 import numpy as np
@@ -338,7 +339,12 @@ def run_scenario(name, n=None, timeout=600):
     start_node, result, expected = builder(n, **kwargs)
     g = Graph(start_node)
 
-    cpu0 = time.process_time()
+    def cpu():
+        # this process plus its (joined) computer processes
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return time.process_time() + children.ru_utime + children.ru_stime
+
+    cpu0 = cpu()
     t0 = time.perf_counter()
     g.start_all()
     t1 = time.perf_counter()
@@ -347,7 +353,7 @@ def run_scenario(name, n=None, timeout=600):
     finished = g.is_finished()
     g.stop_all()
     t3 = time.perf_counter()
-    cpu1 = time.process_time()
+    cpu1 = cpu()
 
     res = result.read()
     ok = finished and res['count'] == expected['count'] and res['ordered']
@@ -365,7 +371,7 @@ def run_scenario(name, n=None, timeout=600):
         teardown_s=t3 - t2,
         total_s=t3 - t0,
         msgs_per_s=expected['messages'] / run_time if run_time > 0 else float('inf'),
-        main_cpu_s=cpu1 - cpu0,
+        cpu_s=cpu1 - cpu0,
         latency_mean_ms=1000 * res['latency_sum'] / max(res['count'], 1),
         latency_max_ms=1000 * res['latency_max'],
         floor_s=compute_floor(name, n),

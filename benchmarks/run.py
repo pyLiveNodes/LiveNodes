@@ -72,8 +72,8 @@ HEADER = (f"{'scenario':<32} {'n':>7} {'ok':>4} {'run [s]':>9} {'msgs/s':>12} {'
 def speedup_table(pairs):
     """pairs: [(baseline, after)] -> markdown table"""
     lines = ["| scenario | n | baseline run [s] | after run [s] | baseline msgs/s | after msgs/s | speedup | "
-             "user-code floor [s] | framework overhead baseline -> after [s] | overhead reduction |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "user-code floor [s] | framework overhead baseline -> after [s] | overhead reduction | CPU [s] baseline -> after |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for b, r in pairs:
         speed = r['msgs_per_s'] / b['msgs_per_s']
         floor = r.get('floor_s')
@@ -84,8 +84,12 @@ def speedup_table(pairs):
             fl = f"{floor:.3f}"
         else:
             over, red, fl = '-', '-', '-'
+        cpu = f"{b['cpu_s']:.2f} -> {r['cpu_s']:.2f}" if 'cpu_s' in b and 'cpu_s' in r else '-'
         lines.append(f"| {r['scenario']} | {r['n']} | {b['run_s']:.3f} | {r['run_s']:.3f} | {b['msgs_per_s']:,.0f} | "
-                     f"{r['msgs_per_s']:,.0f} | {speed:.1f}x | {fl} | {over} | {red} |")
+                     f"{r['msgs_per_s']:,.0f} | {speed:.1f}x | {fl} | {over} | {red} | {cpu} |")
+        if r['latency_max_ms']:
+            lines.append(f"| {r['scenario']} latency mean/max [ms] | | {b['latency_mean_ms']:.2f} / {b['latency_max_ms']:.1f} | "
+                         f"{r['latency_mean_ms']:.2f} / {r['latency_max_ms']:.1f} | | | | | | | |")
     return '\n'.join(lines)
 
 
