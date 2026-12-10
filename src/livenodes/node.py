@@ -254,8 +254,12 @@ class Node(Connectionist, Logger, Serializer):
 
     # _computer thread
     async def _await_input(self, queue):
+        net_out = self.data_storage._net_out
         while True:
             try:
+                if net_out:
+                    # an output goes to another host: stop taking inputs while it is congested (back-pressure)
+                    await self.data_storage.wait_writable()
                 ctr = await queue.update()
             except asyncio.CancelledError:
                 break
@@ -290,8 +294,9 @@ class Node(Connectionist, Logger, Serializer):
         for queue in self.data_storage.in_bridges.values():
             # self.debug(str(queue))
             subscribe = getattr(queue, 'subscribe', None)
-            if subscribe is not None and type(self)._await_input is Node._await_input:
+            if subscribe is not None and type(self)._await_input is Node._await_input and not self.data_storage._net_out:
                 # the bridge calls _on_input itself: no task and future per message
+                # (not for nodes with network outputs: they apply back-pressure in _await_input)
                 self.bridge_listeners.append(subscribe(self._on_input, self._loop))
             else:
                 self.bridge_listeners.append(self._loop.create_task(self._await_input(queue)))

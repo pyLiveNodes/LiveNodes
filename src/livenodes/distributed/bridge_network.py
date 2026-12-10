@@ -1,0 +1,599 @@
+import asyncio
+import logging
+import os
+import socket
+import threading
+import time
+import weakref
+from collections import deque
+from multiprocessing import util
+
+from livenodes.components.bridges.bridge_stream import Bridge_stream, END_OF_STREAM, is_end_of_stream
+from livenodes.components.bridges import bridge_process
+from livenodes.components.computer import parse_location
+
+from . import auth, codec, wire
+
+logger = logging.getLogger('livenodes')
+
+# the feeder writes at most this many bytes per send call (one batch of frames)
+_BATCH_BYTES = 1 << 20
+# the outbox may grow to this multiple of send_buffer for nodes that keep emitting while congested (they
+# should wait in wait_writable); beyond it items are dropped (logged), so memory stays bounded
+_HARD_LIMIT_FACTOR = 4
+_STOP = object()
+
+
+def data_context(bridge_id):
+    return b'data|' + bridge_id.encode('ascii')
+
+
+class Bridge_network(Bridge_stream):
+    """Sender and receiver run on different hosts: one TCP connection per bridge.
+
+    The same class has two modes, one object on each host:
+
+    - ``mode='recv'`` (host of the receiving node): owns a listening socket, created before the computers
+      fork so that the receiving computer inherits it (the others close their copy, see
+      release_unused_ends). The receiving node's event loop accepts connections until one authenticates with
+      the run key (see auth.py), then reads frames with an asyncio.Protocol. It stops reading the socket while
+      more than ``Limits.recv_entries`` entries / ``recv_bytes`` bytes are buffered (received but not yet
+      handed out, plus handed out but not yet processed), so a slow node pushes back on the sender through
+      TCP instead of buffering without bound.
+    - ``mode='send'``: put() encodes the item (codec; pickle only if both hosts and the coordinator allow it)
+      into an outbox; a feeder thread in the sending process connects, authenticates and writes the frames in
+      batches. put() and close() never block the node's event loop. Once ``send_buffer`` bytes are queued the
+      bridge is *congested*: nodes with network outputs wait in ``Multiprocessing_Data_Storage.wait_writable``
+      (producers between items, other nodes before taking their next input) until it drained to half. A node
+      that keeps emitting regardless can fill the outbox to 4x ``send_buffer``; beyond that items are dropped
+      with an error.
+
+    The end of the stream is its own frame type. A connection lost before it counts as the end of the
+    stream at the receiver (logged as an error); a send error counts as a broken pipe at the sender (logged
+    once, later items are dropped).
+
+    Not registered in the bridge registry: the distributed coordinator creates these explicitly for
+    connections between hosts.
+    """
+
+    # Multiprocessing_Data_Storage applies asynchronous back-pressure for these (see wait_writable)
+    has_backpressure = True
+
+    def __init__(self, _from=None, _to=None, bridge_id='', run_key=b'', mode='recv', limits=None,
+                 allow_pickle=False, bind='127.0.0.1', peer_name='peer', **kwargs):
+        super().__init__(_from=_from, _to=_to, **kwargs)
+        if mode not in ('recv', 'send'):
+            raise ValueError(f'unknown mode {mode}')
+        self.bridge_id = bridge_id
+        self.mode = mode
+        self._key = run_key
+        self._limits = limits or wire.Limits()
+        self._allow_pickle = allow_pickle
+        self.peer_name = peer_name
+        self._context = data_context(bridge_id)
+        self.has_backpressure = mode == 'send'
+        bridge_process._INSTANCES.add(self)
+
+        # --- receiver state
+        self._listener = None
+        self.port = None
+        self._connected = False
+        self._eof = False
+        self._eos_received = False
+        self._recv_stopped = False
+        self._transport = None
+        self._raw_sock = None
+        self._paused = False
+        self._waiter = None
+        # payload sizes of the entries in _inbox (same order) and of the entries in _read (by ctr)
+        self._inbox_sizes = deque()
+        self._read_sizes = {}
+        self._buffered_bytes = 0
+        if mode == 'recv':
+            listener = socket.socket(socket.AF_INET6 if ':' in bind else socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((bind, 0))
+            listener.listen(8)
+            listener.setblocking(False)
+            self._listener = listener
+            self.port = listener.getsockname()[1]
+
+        # --- sender state
+        self.peer = None
+        self._outbox = deque()
+        self._cond = threading.Condition()
+        # shared with the feeder thread and the finalizers (they must not reference the bridge)
+        self._state = _new_state()
+        self._feeder = None
+        self._feeder_pid = None
+        self._sock_holder = [None]
+
+    def __str__(self) -> str:
+        return f"<Bridge_network:{self.mode}:{self.bridge_id[:8]}>"
+
+    @staticmethod
+    def can_handle(_from, _to, _data_type=None):
+        # only created explicitly by the distributed coordinator
+        return False, 100
+
+    def set_peer(self, address, port):
+        self.peer = (address, int(port))
+
+    def release_unused_ends(self, process):
+        """Close the listening socket in every process but the receiving one (see release_unused_pipe_ends)."""
+        if self.mode == 'recv' and self._listener is not None and self._to is not None \
+                and parse_location(self._to)[1] != process:
+            self._close_listener()
+
+    def _close_listener(self):
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            try:
+                listener.close()
+            except OSError:
+                pass
+
+    def abort(self):
+        """Drop the connection now, either side (used when the run is torn down)."""
+        if self.mode == 'recv':
+            self.stop_recv()
+            return
+        state = self._state
+        with self._cond:
+            state['broken'] = True
+            self._outbox.clear()
+            state['bytes'] = 0
+            self._cond.notify_all()
+        _wake_writable(state)
+        sock = self._sock_holder[0]
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    # === sender ======================================================================================
+    def ready_send(self):
+        if self.mode == 'send' and self._feeder_pid != os.getpid():
+            self._start_feeder()
+
+    def _start_feeder(self):
+        if self.peer is None:
+            raise RuntimeError(f'{self}: no peer address set')
+        self._feeder_pid = os.getpid()
+        self._outbox = deque()
+        self._cond = threading.Condition()
+        self._state = _new_state()
+        self._sock_holder = [None]
+        args = (self._cond, self._outbox, self._state, self._sock_holder, self.peer, self._key, self._context,
+                self._limits, str(self), self.peer_name)
+        self._feeder = threading.Thread(target=_feed, args=args, name=f'Bridge_network feeder {self.bridge_id[:8]}',
+                                        daemon=True)
+        self._feeder.start()
+        # at process exit (or when the bridge is collected): let the feeder send what is queued, then stop it,
+        # and wait for it while it makes progress (see _finalize_join)
+        util.Finalize(self, Bridge_network._finalize_stop, (self._cond, self._outbox), exitpriority=10)
+        util.Finalize(self._feeder, Bridge_network._finalize_join,
+                      (weakref.ref(self._feeder), self._state, self._limits.send_timeout), exitpriority=-5)
+
+    @staticmethod
+    def _finalize_stop(cond, outbox):
+        with cond:
+            outbox.append((_STOP, b''))
+            cond.notify_all()
+
+    @staticmethod
+    def _finalize_join(feeder_ref, state, send_timeout):
+        feeder = feeder_ref()
+        if feeder is None:
+            return
+        # wait while the feeder still gets data out; give up once nothing moved for send_timeout
+        start = time.monotonic()
+        while feeder.is_alive():
+            feeder.join(0.05)
+            if time.monotonic() - max(state['progress'], start) > send_timeout:
+                logger.error('Bridge_network: receiver stopped reading, dropping unsent items at exit')
+                return
+
+    def _log_once(self, key, msg):
+        logged = self._state['error_logged']
+        if key not in logged:
+            logged.add(key)
+            logger.error(f'{self}: {msg}')
+
+    # _from thread
+    def congested(self):
+        state = self._state
+        return state['bytes'] >= self._limits.send_buffer and not state['broken']
+
+    # _from thread
+    async def wait_writable(self):
+        """Return once the outbox drained to half of send_buffer (or the connection broke)."""
+        state = self._state
+        while self.congested():
+            event = asyncio.Event()
+            state['wake'] = (asyncio.get_running_loop(), event)
+            # re-check after publishing the waiter: the feeder may have drained in between
+            if not self.congested():
+                break
+            await event.wait()
+
+    def _send(self, entry):
+        if self.mode != 'send':
+            raise RuntimeError(f'{self}: put() on the receiving end')
+        if self._feeder_pid != os.getpid():
+            self._start_feeder()
+        state = self._state
+        if state['broken']:
+            return
+        if is_end_of_stream(entry):
+            # never bounded: the end of the stream must always get through
+            with self._cond:
+                self._outbox.append((wire.END_OF_STREAM, b''))
+                self._cond.notify_all()
+            return
+        try:
+            payload = codec.encode(entry, allow_pickle=self._allow_pickle)
+        except codec.EncodeError as err:
+            self._log_once(('encode', type(entry[1])), f'dropping item that can not be sent: {err}')
+            return
+        size = len(payload)
+        if size > self._limits.max_frame:
+            self._log_once('size', f'dropping item of {size} bytes, larger than max_frame ({self._limits.max_frame}, '
+                                   'LIVENODES_NET_MAX_FRAME)')
+            return
+        with self._cond:
+            if state['bytes'] and state['bytes'] + size > _HARD_LIMIT_FACTOR * self._limits.send_buffer:
+                state['dropped'] += 1
+                self._log_once('full', f'{self.peer_name} reads slower than items are emitted and the outbox is full '
+                                       f'({state["bytes"]} bytes): dropping items')
+                return
+            self._outbox.append((wire.DATA, payload))
+            state['bytes'] += size
+            self._cond.notify_all()
+
+    # === receiver ====================================================================================
+    def stop_recv(self):
+        """The receiving node stopped: close the connection (the sender sees a broken pipe and stops).
+        Also safe after the node's event loop was closed."""
+        self._recv_stopped = True
+        self._close_listener()
+        transport, self._transport = self._transport, None
+        if transport is not None:
+            try:
+                transport.abort()
+            except Exception:
+                pass
+        sock, self._raw_sock = self._raw_sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _end_stream(self, error=None):
+        if error:
+            logger.error(f'{self}: {error}; ending the stream')
+        self._eof = True
+        if not self._eos_received and not self._end_of_stream and not any(map(is_end_of_stream, self._inbox)):
+            self._eos_received = True
+            self._inbox.append((None, END_OF_STREAM))
+            self._inbox_sizes.append(0)
+        self._wake()
+
+    def _wake(self):
+        waiter = self._waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+    def _buffered(self):
+        return len(self._inbox) + len(self._read)
+
+    def _pause_if_full(self):
+        if not self._paused and (self._buffered() >= self._limits.recv_entries
+                                 or self._buffered_bytes >= self._limits.recv_bytes):
+            self._paused = True
+            if self._transport is not None:
+                self._transport.pause_reading()
+
+    def _resume_if_drained(self):
+        if self._paused and self._buffered() <= self._limits.recv_entries // 2 \
+                and self._buffered_bytes <= self._limits.recv_bytes // 2:
+            self._paused = False
+            if self._transport is not None:
+                self._transport.resume_reading()
+
+    # called by the protocol (receiver loop)
+    def _on_data(self, payload):
+        try:
+            ctr, item = codec.decode(payload, allow_pickle=self._allow_pickle)
+        except (codec.DecodeError, ValueError, TypeError) as err:
+            logger.error(f'{self}: could not decode item, dropping it: {err}')
+            return
+        size = len(payload)
+        self._inbox.append((ctr, item))
+        self._inbox_sizes.append(size)
+        self._buffered_bytes += size
+        self._pause_if_full()
+        self._wake()
+
+    def _on_end_of_stream(self):
+        self._eos_received = True
+        self._inbox.append((None, END_OF_STREAM))
+        self._inbox_sizes.append(0)
+        self._eof = True
+        self._wake()
+
+    def _on_lost(self, exc, truncated):
+        self._transport = None
+        if self._eos_received or self._recv_stopped:
+            return
+        what = 'inside a frame' if truncated else 'before the end of the stream'
+        self._end_stream(f'connection from {self.peer_name} lost {what} ({exc!r})')
+
+    def _take(self):
+        size = self._inbox_sizes.popleft() if self._inbox_sizes else 0
+        ctr = super()._take()
+        if ctr is not None and size:
+            # replaces an older entry with the same ctr, if any
+            self._buffered_bytes -= self._read_sizes.get(ctr, 0)
+            self._read_sizes[ctr] = size
+        return ctr
+
+    def discard_before(self, ctr):
+        super().discard_before(ctr)
+        sizes = self._read_sizes
+        if sizes:
+            read = self._read
+            for key in [k for k in sizes if k not in read]:
+                self._buffered_bytes -= sizes.pop(key)
+        self._resume_if_drained()
+
+    async def _accept(self):
+        loop = asyncio.get_running_loop()
+        limits = self._limits
+        deadline = time.monotonic() + limits.connect_timeout
+        tls_ctx = auth.server_tls_context()
+        while not self._connected:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._listener is None:
+                self._close_listener()
+                self._end_stream(f'{self.peer_name} did not connect within {limits.connect_timeout}s')
+                return
+            try:
+                sock, addr = await asyncio.wait_for(loop.sock_accept(self._listener), remaining)
+            except asyncio.TimeoutError:
+                continue
+            except OSError as err:
+                self._close_listener()
+                self._end_stream(f'accept failed ({err!r})')
+                return
+            wire.configure_socket(sock)
+            protocol = _ReceiverProtocol(self, loop)
+            transport = None
+            try:
+                kwargs = dict(ssl=tls_ctx, ssl_handshake_timeout=limits.handshake_timeout) if tls_ctx else {}
+                transport, _ = await asyncio.wait_for(
+                    loop.connect_accepted_socket(lambda: protocol, sock, **kwargs), limits.handshake_timeout)
+                await asyncio.wait_for(asyncio.shield(protocol.authed), limits.handshake_timeout)
+            except asyncio.CancelledError:
+                if transport is not None:
+                    transport.abort()
+                else:
+                    sock.close()
+                raise
+            except Exception as err:
+                # keep listening: a stray or hostile connection must not take the bridge down
+                logger.warning(f'{self}: rejected connection from {addr[0]}: {err!r}')
+                if transport is not None:
+                    transport.abort()
+                else:
+                    sock.close()
+                continue
+            self._connected = True
+            self._transport = transport
+            self._raw_sock = sock
+            self._close_listener()
+            if self._paused:
+                transport.pause_reading()
+
+    async def _fill_inbox(self):
+        if self.mode != 'recv':
+            raise RuntimeError(f'{self}: update() on the sending end')
+        if not self._connected and not self._eof:
+            await self._accept()
+            if self._inbox:
+                return
+        if self._inbox:
+            return
+        loop = asyncio.get_running_loop()
+        if self._eof:
+            # nothing can arrive anymore: wait until cancelled (like any other idle bridge)
+            await loop.create_future()
+        self._resume_if_drained()
+        waiter = loop.create_future()
+        self._waiter = waiter
+        try:
+            if not self._inbox:
+                await waiter
+        finally:
+            self._waiter = None
+
+
+class _ReceiverProtocol(asyncio.Protocol):
+    def __init__(self, bridge, loop):
+        self.bridge = bridge
+        self.transport = None
+        self.buf = bytearray()
+        self.authed = loop.create_future()
+        # the future may be left unawaited when the connection fails early: don't warn about it
+        self.authed.add_done_callback(lambda f: f.cancelled() or f.exception())
+        self._authed = False
+        self._nonce = None
+        self._done = False
+
+    def connection_made(self, transport):
+        self.transport = transport
+        self._nonce, challenge = auth.make_challenge()
+        transport.write(wire.frame(wire.CHALLENGE, challenge))
+
+    def data_received(self, data):
+        if self._done:
+            return
+        buf = self.buf
+        buf += data
+        pos, n = 0, len(buf)
+        bridge = self.bridge
+        header = wire.HEADER
+        try:
+            while n - pos >= header.size:
+                ftype, length = header.unpack_from(buf, pos)
+                limit = bridge._limits.max_frame if self._authed else wire.PRE_AUTH_MAX_FRAME
+                if length > limit:
+                    raise wire.ProtocolError(f'{wire.FRAME_NAMES.get(ftype, ftype)} frame of {length} bytes '
+                                             f'exceeds the limit of {limit}')
+                start = pos + header.size
+                if n - start < length:
+                    break
+                pos = start + length
+                # a fresh bytearray per frame: decoded arrays are writable views into it
+                payload = buf[start:pos]
+                if not self._authed:
+                    self._handshake(ftype, payload)
+                elif ftype == wire.DATA:
+                    bridge._on_data(payload)
+                elif ftype == wire.END_OF_STREAM:
+                    bridge._on_end_of_stream()
+                    self._done = True
+                    self.transport.close()
+                    break
+                elif ftype == wire.PING:
+                    pass
+                else:
+                    raise wire.ProtocolError(f'unexpected {wire.FRAME_NAMES.get(ftype, ftype)} frame')
+        except (wire.ProtocolError, auth.AuthError) as err:
+            self._fail(err)
+            return
+        if pos:
+            del buf[:pos]
+
+    def _handshake(self, ftype, payload):
+        if ftype != wire.AUTH:
+            raise auth.AuthError(f'expected AUTH, got {wire.FRAME_NAMES.get(ftype, ftype)}')
+        try:
+            ok = auth.check_auth(self.bridge._key, self.bridge._context, self._nonce, payload)
+        except auth.AuthError as err:
+            self.transport.write(wire.frame(wire.ERROR, str(err).encode()))
+            raise
+        self.transport.write(wire.frame(wire.AUTH_OK, ok))
+        self._authed = True
+        self.authed.set_result(True)
+
+    def _fail(self, err):
+        self._done = True
+        if not self.authed.done():
+            self.authed.set_exception(err)
+        else:
+            logger.error(f'{self.bridge}: protocol error from {self.bridge.peer_name}: {err}')
+        self.transport.abort()
+
+    def connection_lost(self, exc):
+        if not self.authed.done():
+            self.authed.set_exception(ConnectionError(f'closed during handshake ({exc!r})'))
+            return
+        if self._authed:
+            self.bridge._on_lost(exc, truncated=bool(self.buf) and not self.bridge._eos_received)
+
+
+def _new_state():
+    # 'bytes': encoded bytes waiting in the outbox; 'wake': (loop, asyncio.Event) of a node waiting in
+    # wait_writable; 'progress': last time the feeder got data out
+    return {'broken': False, 'progress': time.monotonic(), 'error_logged': set(), 'bytes': 0, 'wake': None,
+            'dropped': 0}
+
+
+def _wake_writable(state):
+    wake, state['wake'] = state['wake'], None
+    if wake is not None:
+        loop, event = wake
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            # the node's loop is closed already
+            pass
+
+
+def _feed(cond, outbox, state, sock_holder, peer, key, context, limits, name, peer_name):
+    """Feeder thread (sending process): connect, authenticate, then write queued frames in batches."""
+    sock = None
+    low_water = limits.send_buffer // 2
+    try:
+        deadline = time.monotonic() + limits.connect_timeout
+        tls_ctx = auth.client_tls_context()
+        while True:
+            if state['broken']:
+                return
+            try:
+                # the receiver answers once its computer started (it accepts in its event loop): wait for
+                # the challenge up to the connect deadline
+                timeout = max(limits.handshake_timeout, deadline - time.monotonic())
+                sock = auth.connect(peer[0], peer[1], key, context, timeout, tls_ctx)
+                break
+            except auth.AuthError:
+                raise
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        sock_holder[0] = sock
+        state['progress'] = time.monotonic()
+        while True:
+            parts, size, done = [], 0, False
+            with cond:
+                while not outbox and not state['broken']:
+                    cond.wait()
+                if state['broken']:
+                    return
+                while outbox and size < _BATCH_BYTES:
+                    ftype, payload = outbox.popleft()
+                    if ftype is _STOP:
+                        done = True
+                        break
+                    parts.append(wire.HEADER.pack(ftype, len(payload)))
+                    parts.append(payload)
+                    size += len(payload)
+                    if ftype == wire.END_OF_STREAM:
+                        done = True
+                        break
+                # these bytes left the outbox
+                state['bytes'] -= size
+            if state['wake'] is not None and state['bytes'] <= low_water:
+                _wake_writable(state)
+            if parts:
+                wire.send_all(sock, b''.join(parts), limits.send_timeout)
+                state['progress'] = time.monotonic()
+            if done:
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                return
+    except Exception as err:
+        if not state['broken']:
+            state['broken'] = True
+            if 'feeder' not in state['error_logged']:
+                state['error_logged'].add('feeder')
+                logger.error(f'{name}: connection to {peer_name} ({peer[0]}:{peer[1]}) broken, dropping further '
+                             f'items: {err!r}')
+        with cond:
+            outbox.clear()
+            state['bytes'] = 0
+            cond.notify_all()
+    finally:
+        _wake_writable(state)
+        sock_holder[0] = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass

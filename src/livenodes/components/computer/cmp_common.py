@@ -97,6 +97,10 @@ class Processor_base(Logger):
     successor = None
     # default child entrypoint
 
+    # handlers for the log records of computer processes (none by default: they are dropped). A distributed
+    # session sets its log forwarder here, so records from its processes reach the starting machine.
+    queue_listener_handlers = ()
+
     @classmethod
     def group_factory(cls, items, bridges, start_timeout=30, stop_timeout=30, close_timeout=30):
         """
@@ -166,7 +170,7 @@ class Processor_base(Logger):
             self.info(f"Using parent log queue {self.parent_log_queue}")
             # logger = self.get_logger()
             # start listener to handle queued records and retain reference for cleanup
-            self.queue_listener = QueueListener(self.parent_log_queue)
+            self.queue_listener = QueueListener(self.parent_log_queue, *self.queue_listener_handlers)
             self.queue_listener.start()
 
 

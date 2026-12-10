@@ -39,8 +39,8 @@ _STOP = object()  # tells the feeder thread to exit (put by the exit/GC finalize
 
 logger = logging.getLogger('livenodes')
 
-# every Bridge_process alive in this process (inherited by forked computer processes, see
-# release_unused_pipe_ends)
+# every Bridge_process (and other bridge with release_unused_ends) alive in this process (inherited by
+# forked computer processes, see release_unused_pipe_ends)
 _INSTANCES = weakref.WeakSet()
 
 
@@ -53,8 +53,10 @@ def release_unused_pipe_ends(process, bridges=None):
     sender holds the write end and only the receiver the read end, so a receiver that dies shows up as a
     broken pipe at the sender, and a sender that dies as the end of the stream at the receiver."""
     for bridge in list(_INSTANCES if bridges is None else bridges):
-        if isinstance(bridge, Bridge_process):
-            bridge.release_unused_ends(process)
+        # Bridge_process and other bridges holding inherited OS resources (e.g. Bridge_network listeners)
+        release = getattr(bridge, 'release_unused_ends', None)
+        if release is not None:
+            release(process)
 
 
 def _feed(outbox, writer, name):
