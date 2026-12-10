@@ -835,6 +835,23 @@ def test_abort_interrupts_a_hanging_connect():
         listener.close()
 
 
+def test_interrupted_sender_that_never_started_does_not_start_a_feeder():
+    """A node stopped before it was started: the end of stream from node.stop() (close_bridges) must not
+    start a feeder that then tries to reach a peer that may be gone."""
+    listener = socket.create_server(('127.0.0.1', 0), backlog=4)  # never accepts
+    send = Bridge_network(_from=':', _to='h@:', bridge_id='b7', run_key=b'k' * 32, mode='send', limits=_limits())
+    send.set_peer('127.0.0.1', listener.getsockname()[1])
+    try:
+        send.interrupt_send()
+        send.close()
+        send.put(0, 'never sent')
+        send.start_send()
+        assert send._feeder is None
+        assert send._feeder_pid is None
+    finally:
+        listener.close()
+
+
 def test_stop_recv_from_another_thread():
     send, recv = _bridge_pair(limits=_limits(send_buffer=1 << 16))
     lp = _Loop()

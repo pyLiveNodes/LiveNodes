@@ -228,8 +228,9 @@ def env_hosts():
 
 def candidates(hosts=None, lan=True, timeout=0.5, udp_targets=('255.255.255.255',), udp_port=DISCOVERY_PORT):
     """All discovery sources merged: explicit hosts (argument and LIVENODES_HOSTS), the local registry and
-    (when lan) a UDP broadcast. De-duplicated by host id, then by address and port; a LAN address is
-    preferred over loopback for the same host."""
+    (when lan) a UDP broadcast, merged by address and port only (see merge). One host under several
+    addresses is de-duplicated after authentication by the id it reports, preferring a LAN address over
+    loopback (coordinator.select_hosts)."""
     entries = [parse_host_spec(h) for h in list(hosts or []) + env_hosts()]
     entries += read_registry()
     if lan:

@@ -62,17 +62,18 @@ def local_child_main(location, successor, successor_args,
         # if stop_event triggered, handle external stop
         if stop_future in done:
             log.info('Stopping nodes')
+            # stopped on request: network senders don't wait at this process's exit to deliver the rest
+            # (the receiving host may be frozen). Before node.stop(): its end of stream must not start a
+            # feeder for a node that never started
+            for node in nodes:
+                data_storage = getattr(node, 'data_storage', None)
+                if data_storage is not None and data_storage._net_out:
+                    data_storage.interrupt_sending()
             for node in nodes:
                 try:
                     node.stop()
                 except Exception:
                     log.exception(f"Error stopping node {node}")
-            # stopped on request: network senders don't wait at this process's exit to deliver the rest
-            # (the receiving host may be frozen)
-            for node in nodes:
-                data_storage = getattr(node, 'data_storage', None)
-                if data_storage is not None and data_storage._net_out:
-                    data_storage.interrupt_sending()
             # give the nodes some time to stop gracefully
             # not sure if we even need a timeout here, as the nodes are not stopped asynchronously
             # await asyncio.sleep(stop_timeout)

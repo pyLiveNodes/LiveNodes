@@ -179,8 +179,13 @@ class Bridge_network(Bridge_stream):
         pass
 
     def start_send(self):
-        if self.mode == 'send' and self._feeder_pid != os.getpid():
+        if self.mode == 'send' and self._feeder_pid != os.getpid() and not self._given_up():
             self._start_feeder()
+
+    def _given_up(self):
+        """Broken or interrupted before this process started its feeder (e.g. a node stopped before it was
+        started): there is nothing to deliver, and a new feeder would only try to reach a peer that may be gone."""
+        return self._state['broken'] or self._state['interrupted']
 
     def _start_feeder(self):
         if self.peer is None:
@@ -256,6 +261,8 @@ class Bridge_network(Bridge_stream):
         if self.mode != 'send':
             raise RuntimeError(f'{self}: put() on the receiving end')
         if self._feeder_pid != os.getpid():
+            if self._given_up():
+                return
             self._start_feeder()
         state = self._state
         if state['broken']:
@@ -475,6 +482,9 @@ class Bridge_network(Bridge_stream):
             # cancelled (the node stopped): a connection that won but is not taken over must not stay open
             if won.done() and not won.cancelled():
                 won.result().transport.abort()
+            elif not won.done():
+                # no handshake still running in the finally below may win now
+                won.cancel()
             raise
         finally:
             if accept_task is not None:

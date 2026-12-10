@@ -36,6 +36,19 @@ class Processor_process(Processor_base):
         # a child process running the shared child_main entrypoint
         return MP_CTX.Process(target=_process_child_main, args=args, name=name)
 
+    def close(self):
+        worker = self.worker
+        super().close()
+        # The child acknowledged the close and exits; at its exit, network senders flush what is queued. A
+        # sender whose peer froze right after the node finished would keep the process for the send timeout.
+        # A normal run is past this point already (join_all waited for every node, so their data arrived).
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2)
+            if worker.is_alive():
+                self.warn('Worker did not exit after closing -> killing it')
+                worker.kill()
+                worker.join(timeout=5)
+
     def _kill_worker(self):
         if self.worker and self.worker.is_alive():
             self.worker.terminate()
