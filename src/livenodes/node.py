@@ -262,12 +262,31 @@ class Node(Connectionist, Logger, Serializer):
                 self.error(err)
 
     # _computer thread
+    def _on_input(self, ctr):
+        """Callback for bridges that push entries (see Bridge_local.subscribe); same handling as one
+        iteration of _await_input."""
+        try:
+            if ctr is None:
+                for pending in self.data_storage.pending_ctrs():
+                    self._process(pending)
+                return
+            self._process(ctr)
+        except Exception as err:
+            self.logger.exception(f'failed to execute _process in queue update')
+            self.error(err)
+
+    # _computer thread
     def _setup_process(self):
         self.bridge_listeners = []
         # TODO: this should not be here. Node should not now about internals of data storage (albeit, data_storage could actually be a mixin...)
         for queue in self.data_storage.in_bridges.values():
             # self.debug(str(queue))
-            self.bridge_listeners.append(self._loop.create_task(self._await_input(queue)))
+            subscribe = getattr(queue, 'subscribe', None)
+            if subscribe is not None:
+                # the bridge calls _on_input itself: no task and future per message
+                self.bridge_listeners.append(subscribe(self._on_input, self._loop))
+            else:
+                self.bridge_listeners.append(self._loop.create_task(self._await_input(queue)))
         self.debug(f'Found {len(self.bridge_listeners)} input bridges')
 
         # TODO: should we add a "on fail wrap up and tell parent" task here? ie task(wait(self.bridge_listeners, return=first_exception))

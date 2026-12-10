@@ -1,4 +1,5 @@
 from .bridge_abstract import Bridge
+from .bridge_stream import Bridge_stream
 
 from .bridge_local import Bridge_local
 from .bridge_thread import Bridge_thread
