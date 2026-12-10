@@ -260,3 +260,28 @@ def test_process_bridge_drops_put_after_close():
     bridge.put(1, 'late')
     got, nones = drain(bridge)
     assert got == [(0, 'a')] and nones == 1
+
+
+def test_process_bridge_eof_counts_as_end_of_stream_once():
+    """All writer ends closed without a marker (e.g. the sender died): one None, then update()
+    blocks instead of spinning on the closed pipe."""
+
+    async def run():
+        bridge = Bridge_process()
+        bridge._writer.close()
+        assert await asyncio.wait_for(bridge.update(), 1) is None
+        assert bridge.closed_and_empty()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(bridge.update(), 0.1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cls", [Bridge_local, Bridge_thread])
+def test_put_after_close_is_dropped(cls):
+    bridge = cls()
+    bridge.put(0, 'a')
+    bridge.close()
+    bridge.put(1, 'late')
+    got, nones = drain(bridge)
+    assert got == [(0, 'a')] and nones == 1

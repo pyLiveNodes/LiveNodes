@@ -2,6 +2,8 @@ import asyncio
 
 from .bridge_stream import Bridge_stream
 
+_DISPATCH_MAX = 1024
+
 
 class Subscription:
     """Returned by subscribe(); cancel() stops the deliveries (same role as cancelling an update() task)."""
@@ -45,9 +47,8 @@ class Bridge_local(Bridge_stream):
         self._dispatch_scheduled = False
 
     def __getstate__(self):
-        state = self.__dict__.copy()
-        state.update(_waiter=None, _woken=None, _subscriber=None, _dispatch_soon=None,
-                     _dispatch_scheduled=False, _changed=None)
+        state = super().__getstate__()
+        state.update(_waiter=None, _woken=None, _subscriber=None, _dispatch_soon=None, _dispatch_scheduled=False)
         return state
 
     # _build thread
@@ -58,11 +59,7 @@ class Bridge_local(Bridge_stream):
 
     # _from thread
     def _send(self, entry):
-        self.put(*entry)
-
-    # _from thread (the hot path: one call per message and connection)
-    def put(self, ctr, item):
-        self._inbox.append((ctr, item))
+        self._inbox.append(entry)
         # Read the receiver's state only after appending (see _fill_inbox and _dispatch for the other half)
         if self._subscriber is not None:
             if not self._dispatch_scheduled:
@@ -114,11 +111,18 @@ class Bridge_local(Bridge_stream):
         # schedules the next dispatch.
         self._dispatch_scheduled = False
         inbox = self._inbox
-        while inbox:
+        # At most _DISPATCH_MAX entries per loop turn, so a sender that keeps the inbox full (another
+        # thread) can't keep the receiving loop from running its other callbacks.
+        for _ in range(_DISPATCH_MAX):
+            if not inbox:
+                return
             callback = self._subscriber
             if callback is None:
                 return
             callback(self._take())
+        if inbox and not self._dispatch_scheduled and self._subscriber is not None:
+            self._dispatch_scheduled = True
+            asyncio.get_running_loop().call_soon(self._dispatch)
 
 
 def _resolve(waiter):

@@ -19,6 +19,7 @@ class Bridge_stream(Bridge):
     The receiving side is shared here, a subclass only provides the transport:
 
     - ``_send(entry)``: sender side, append one entry. Must never block the sender's event loop.
+      Nothing is sent after the end-of-stream marker (put() after close() is dropped).
     - ``await _fill_inbox()``: receiver side, return once at least one entry was appended to
       ``self._inbox`` (a deque the transport may also append to directly).
 
@@ -46,6 +47,12 @@ class Bridge_stream(Bridge):
         # _from thread
         self._close_sent = False
 
+    def __getstate__(self):
+        # loop-bound receiver state can't be pickled (spawn start method); it is created lazily
+        state = self.__dict__.copy()
+        state['_changed'] = None
+        return state
+
     # --- transport (subclasses) ------------------------------------------------------------------
     # _from thread
     def _send(self, entry):
@@ -66,6 +73,10 @@ class Bridge_stream(Bridge):
 
     # _from thread
     def put(self, ctr, item):
+        if self._close_sent:
+            # nothing may follow the end-of-stream marker (the receiver may be finishing already)
+            self.debug('Dropping item put after close')
+            return
         self._send((ctr, item))
 
     # _from thread
@@ -122,10 +133,14 @@ class Bridge_stream(Bridge):
             # processable now (it no longer counts as required).
             return None
         itm_ctr, item = entry
-        order = self._read_order
-        if order and itm_ctr < order[-1]:
-            self._read_ascending = False
-        order.append(itm_ctr)
+        if self._read_ascending:
+            order = self._read_order
+            if order and itm_ctr < order[-1]:
+                # out of order: discard_before() scans _read until it is empty again
+                self._read_ascending = False
+                order.clear()
+            else:
+                order.append(itm_ctr)
         self._read[itm_ctr] = item
         return itm_ctr
 
@@ -138,7 +153,6 @@ class Bridge_stream(Bridge):
         else:
             super().discard_before(ctr)
             if not read:
-                order.clear()
                 self._read_ascending = True
         if self._end_of_stream and not read:
             self._notify_changed()

@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import os
 import pickle
 import queue
@@ -10,7 +11,7 @@ from multiprocessing.reduction import ForkingPickler
 
 from livenodes.components.computer import parse_location
 
-from .bridge_stream import Bridge_stream, END_OF_STREAM
+from .bridge_stream import Bridge_stream, END_OF_STREAM, is_end_of_stream
 
 # kept for compatibility, the marker now lives in bridge_stream
 _END_OF_STREAM = END_OF_STREAM
@@ -19,47 +20,50 @@ _END_OF_STREAM = END_OF_STREAM
 # feeder only batches what is already queued, it never waits for more, so batching adds no latency.
 _BATCH_ENTRIES = 512
 _BATCH_BYTES = 1 << 20
+# the receiver reads at most this many messages per wakeup before letting its event loop run others
+_READ_MESSAGES = 16
 
-_STOP = object()  # tells the feeder thread to exit (after everything queued before it was sent)
+_STOP = object()  # tells the feeder thread to exit (put by the exit/GC finalizer)
+
+logger = logging.getLogger('livenodes')
 
 
-def _feed(outbox, writer, on_error):
+def _feed(outbox, writer, name):
     """Feeder thread (sender process): pickles queued entries and writes them in batches.
 
     Runs in its own thread like multiprocessing.Queue's feeder, so put() and close() never block the
     node's event loop, even when the receiver's pipe is full (two processes sending to each other
     while both close must not deadlock).
 
-    A batch is one pipe message holding consecutive pickles written by one Pickler, read back by one
-    Unpickler. The memo is kept across the entries of a batch, so module globals, dtypes etc. are
-    written once per batch instead of once per entry (more than halves pickling and unpickling time of
-    small numpy arrays). To keep entries independent like before, an item object that is put again
-    (e.g. a reused buffer) starts a new batch, so it arrives as two objects, not one shared object.
-    A burst of entries thus costs one write here and one read on the receiving side."""
+    A batch is one pipe message holding consecutive, independent pickles (one per entry, memo cleared
+    in between, so every entry unpickles to its own objects, exactly as when sent alone through
+    multiprocessing.Queue). A burst of entries thus costs one write here and one read (and one event
+    loop wakeup) on the receiving side instead of one each per entry.
+
+    Exits after sending the end-of-stream marker (or on _STOP / when the receiver is gone)."""
     get, get_nowait = outbox.get, outbox.get_nowait
     entry = get()
     while True:
         buf = io.BytesIO()
         pickler = ForkingPickler(buf, pickle.HIGHEST_PROTOCOL)
-        count, stop = 0, entry is _STOP
-        item_ids = set()
-        while not stop:
-            item_id = id(entry[1])
-            if item_id in item_ids:
-                break  # same object again: send it in the next batch (entry is kept)
+        count, done = 0, False
+        while True:
+            if entry is _STOP:
+                done = True
+                break
             pos = buf.tell()
             try:
                 pickler.dump(entry)
+                count += 1
             except Exception as err:
-                # an entry that can't be pickled is dropped (like multiprocessing.Queue does); the
-                # pickler's memo may be out of step with what was written, so the batch ends here
+                # an entry that can't be pickled is dropped (like multiprocessing.Queue does)
                 buf.seek(pos)
                 buf.truncate()
-                on_error(err)
-                entry = None
+                logger.error(f'{name}: could not pickle item, dropping it: {err!r}')
+            pickler.clear_memo()
+            if is_end_of_stream(entry):
+                done = True
                 break
-            item_ids.add(item_id)
-            count += 1
             if count >= _BATCH_ENTRIES or buf.tell() >= _BATCH_BYTES:
                 entry = None
                 break
@@ -68,15 +72,14 @@ def _feed(outbox, writer, on_error):
             except queue.Empty:
                 entry = None
                 break
-            stop = entry is _STOP
         if count:
             try:
                 writer.send_bytes(buf.getbuffer())
             except OSError as err:
                 # receiver gone (e.g. BrokenPipeError): nothing more can be sent
-                on_error(err)
+                logger.error(f'{name}: could not send, receiver gone: {err!r}')
                 return
-        if stop:
+        if done:
             return
         if entry is None:
             entry = get()
@@ -104,11 +107,13 @@ class Bridge_process(Bridge_stream):
         self._feeder_pid = None
         # shared with the exit-time finalizer (which must not reference the bridge itself)
         self._join_feeder = [True]
+        # _to thread: every writer end is closed, nothing can arrive anymore
+        self._eof = False
 
     def __getstate__(self):
         # spawn start method: feeder state belongs to the process that created it
-        state = self.__dict__.copy()
-        state.update(_outbox=None, _feeder=None, _feeder_pid=None, _changed=None)
+        state = super().__getstate__()
+        state.update(_outbox=None, _feeder=None, _feeder_pid=None)
         return state
 
     @staticmethod
@@ -122,7 +127,8 @@ class Bridge_process(Bridge_stream):
     def _start_feeder(self):
         self._outbox = queue.SimpleQueue()
         self._feeder_pid = os.getpid()
-        self._feeder = threading.Thread(target=_feed, args=(self._outbox, self._writer, self._feeder_error),
+        # the thread gets no reference to the bridge, so the GC finalizer below can run
+        self._feeder = threading.Thread(target=_feed, args=(self._outbox, self._writer, str(self)),
                                         name=f'Bridge_process feeder {id(self)}', daemon=True)
         self._feeder.start()
         # Like multiprocessing.Queue: at process exit (or once the bridge is collected), let the feeder
@@ -139,9 +145,6 @@ class Bridge_process(Bridge_stream):
         if join_feeder[0] and feeder.is_alive():
             feeder.join()
 
-    def _feeder_error(self, err):
-        self.error(f'Could not send through process bridge: {err!r}')
-
     def cancel_join_thread(self):
         """Don't wait for unsent items at process exit (e.g. when the receiver is known to be gone)."""
         self._join_feeder[0] = False
@@ -152,45 +155,38 @@ class Bridge_process(Bridge_stream):
             self._start_feeder()
         self._outbox.put(entry)
 
-    # _from thread
-    def put(self, ctr, item):
-        if self._close_sent:
-            # the feeder exits after the end-of-stream marker: nothing can follow it
-            self.debug('Dropping item put after close')
-            return
-        self._send((ctr, item))
-
-    # _from thread
-    def close(self):
-        if not self._close_sent:
-            super().close()
-            # the feeder exits once it sent everything up to here, including the marker
-            self._outbox.put(_STOP)
-
     # --- receiver side --------------------------------------------------------------------------
     def _read_available(self):
-        """Move every complete message waiting in the pipe into the inbox. Returns False on EOF."""
+        """Move complete messages waiting in the pipe into the inbox (at most _READ_MESSAGES)."""
+        if self._eof:
+            return
         reader, inbox = self._reader, self._inbox
         try:
-            while reader.poll():
+            for _ in range(_READ_MESSAGES):
+                if not reader.poll():
+                    return
                 blob = reader.recv_bytes()
                 buf = io.BytesIO(blob)
-                # one Unpickler per batch: its memo matches the one Pickler that wrote it (see _feed)
-                load = pickle.Unpickler(buf).load
                 end = len(blob)
                 while buf.tell() < end:
-                    inbox.append(load())
+                    # independent pickles (see _feed): a fresh Unpickler for each
+                    inbox.append(pickle.load(buf))
         except EOFError:
-            # every writer is closed: nothing will come anymore
-            inbox.append((None, END_OF_STREAM))
-            return False
-        return True
+            # every writer end is closed: nothing will come anymore. Count it as the end of stream
+            # (unless the marker came already) and never poll the closed pipe again.
+            self._eof = True
+            if not self._end_of_stream and not any(map(is_end_of_stream, inbox)):
+                inbox.append((None, END_OF_STREAM))
 
     # _to thread
     async def _fill_inbox(self):
-        if not self._read_available() or self._inbox:
+        self._read_available()
+        if self._inbox:
             return
         loop = asyncio.get_running_loop()
+        if self._eof:
+            # nothing can arrive anymore: wait until cancelled (like any other idle bridge)
+            await loop.create_future()
         waiter = loop.create_future()
 
         def on_readable():
