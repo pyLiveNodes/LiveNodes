@@ -3,6 +3,7 @@ discard_before, plus the transport specifics (thread wakeups, subscribe(), proce
 import asyncio
 import multiprocessing as mp
 import random
+import struct
 import threading
 import time
 
@@ -332,9 +333,7 @@ def test_process_bridge_entry_failing_to_unpickle_drops_only_itself():
     for entry in [(0, 'a'), (1, _BreaksOnReceive()), (2, 'c'), (None, bridge_process.END_OF_STREAM)]:
         outbox.put(entry)
     # run the feeder synchronously: it batches everything queued into one message and exits after the marker
-    progress = [0]
-    bridge_process._feed(outbox, bridge._writer, 'test', progress)
-    assert progress == [1]
+    bridge_process._feed(outbox, bridge._writer, 'test')
     got, nones = drain(bridge)
     assert got == [(0, 'a'), (2, 'c')] and nones == 1
 
@@ -374,7 +373,7 @@ def test_process_bridge_decodes_big_batches_in_parts():
     for i in range(n):
         outbox.put((i, i))
     outbox.put((None, bridge_process.END_OF_STREAM))
-    bridge_process._feed(outbox, bridge._writer, 'test', [0])
+    bridge_process._feed(outbox, bridge._writer, 'test')
     bridge._read_available()
     assert len(bridge._inbox) == bridge_process._READ_ENTRIES
     assert bridge._pending is not None
@@ -382,31 +381,35 @@ def test_process_bridge_decodes_big_batches_in_parts():
     assert got == [(i, i) for i in range(n)] and nones == 1
 
 
-def _ready_and_report(bridge, role, out):
-    getattr(bridge, f'ready_{role}')()
+def _release_and_report(bridge, process, out):
+    from livenodes.components.bridges import release_unused_pipe_ends
+    release_unused_pipe_ends(process)  # every Bridge_process this (forked) process inherited
     out.put((bridge._reader.closed, bridge._writer.closed))
 
 
-@pytest.mark.parametrize("locs, role, expected", [
-    (('2:1', '1:1'), 'send', (True, False)),   # sender drops the read end
-    (('2:1', '1:1'), 'recv', (False, True)),   # receiver drops the write end
-    (('2:1', '1'), 'recv', (False, True)),     # receiver on a thread of the main process
-    (('1:1', '1:2'), 'send', (False, False)),  # both ends in one process: keep both
+@pytest.mark.parametrize("locs, process, expected", [
+    (('2:1', '1:1'), '2', (True, False)),   # sender: drops the read end
+    (('2:1', '1:1'), '1', (False, True)),   # receiver: drops the write end
+    (('2:1', '1:1'), '3', (True, True)),    # sibling computer: drops both
+    (('2:1', '1:1'), '', (True, True)),     # main process, not involved: drops both
+    (('2:1', '1'), '', (False, True)),      # main process, receiver on one of its threads
+    (('1:1', '1:2'), '1', (False, False)),  # both ends in one process: keeps both
 ])
-def test_process_bridge_closes_unused_pipe_ends_in_computer_processes(locs, role, expected):
+def test_release_unused_pipe_ends(locs, process, expected):
     bridge = Bridge_process(_from=locs[0], _to=locs[1])
     out = mp.get_context('fork').SimpleQueue()
-    p = mp.get_context('fork').Process(target=_ready_and_report, args=(bridge, role, out))
+    p = mp.get_context('fork').Process(target=_release_and_report, args=(bridge, process, out))
     p.start()
     assert out.get() == expected
     p.join(5)
+    # the parent's ends are untouched by what the child did
+    assert not bridge._reader.closed and not bridge._writer.closed
 
 
-def test_process_bridge_creating_process_keeps_both_ends():
-    """The process that made the bridge may still fork the computer that needs the other end."""
-    bridge = Bridge_process(_from='2:1', _to='1')
-    bridge.ready_recv()
-    bridge.ready_send()
+def test_release_unused_pipe_ends_skips_bridges_without_locations():
+    from livenodes.components.bridges import release_unused_pipe_ends
+    bridge = Bridge_process()
+    release_unused_pipe_ends('', [bridge])
     assert not bridge._reader.closed and not bridge._writer.closed
 
 
@@ -420,25 +423,42 @@ def _blocked_feeder_bridge():
     return bridge
 
 
+def _exit_join(bridge):
+    Bridge_process._finalize_join(lambda: bridge._feeder, bridge._join_feeder, bridge._recv_stopped)
+
+
 def test_process_bridge_exit_join_ends_once_receiver_stopped():
     bridge = _blocked_feeder_bridge()
     bridge.stop_recv()  # what the receiving node does when it stops (in its own process)
-    t = time.perf_counter()
-    Bridge_process._finalize_join(lambda: bridge._feeder, bridge._join_feeder, bridge._recv_stopped,
-                                  bridge._progress)
-    assert time.perf_counter() - t < 1
+    t = time.monotonic()
+    _exit_join(bridge)
+    assert time.monotonic() - t < 1
     bridge.cancel_join_thread()
 
 
-def test_process_bridge_exit_join_gives_up_without_progress(monkeypatch):
-    from livenodes.components.bridges import bridge_process
-    monkeypatch.setattr(bridge_process, '_EXIT_STALL_TIMEOUT', 0.3)
+def test_process_bridge_exit_join_waits_for_a_slow_live_receiver():
+    """No timeout: a receiver that is alive and hasn't stopped gets everything, however slow."""
     bridge = _blocked_feeder_bridge()
-    t = time.perf_counter()
-    Bridge_process._finalize_join(lambda: bridge._feeder, bridge._join_feeder, bridge._recv_stopped,
-                                  bridge._progress)
-    assert 0.25 < time.perf_counter() - t < 2
-    bridge.cancel_join_thread()
+    bridge.close()
+    joiner = threading.Thread(target=_exit_join, args=(bridge,), daemon=True)
+    joiner.start()
+    joiner.join(0.5)
+    assert joiner.is_alive()  # still delivering
+    got, nones = drain(bridge)  # the receiver finally reads
+    assert [c for c, _ in got] == list(range(8)) and nones == 1
+    joiner.join(5)
+    assert not joiner.is_alive()
+
+
+def test_process_bridge_exit_join_ends_when_receiver_is_gone():
+    """Once the last read end is closed (the receiver process died, every other process released its
+    copy), the feeder's write fails and the join ends."""
+    bridge = _blocked_feeder_bridge()
+    bridge._reader.close()
+    t = time.monotonic()
+    _exit_join(bridge)
+    assert time.monotonic() - t < 2
+    assert not bridge._feeder.is_alive()
 
 
 def test_update_yields_to_the_loop_while_data_keeps_coming():
@@ -494,10 +514,68 @@ def test_incomparable_ctrs_fall_back_to_scanning():
     async def run():
         bridge = Bridge_local()
         bridge.put('a', 1)
-        bridge.put(2, 2)  # 2 < 'a' raises TypeError: no order to rely on, but no error either
+        bridge.put(2, 2)  # comparing 2 with 'a' raises TypeError: _take falls back to scanning instead
         assert await bridge.update() == 'a'
         assert await bridge.update() == 2
         assert not bridge._read_ascending
         assert set(bridge._read) == {'a', 2}
+
+    asyncio.run(run())
+
+
+def test_update_yields_with_small_synchronous_refills():
+    """The process transport refills the inbox without suspending when data is waiting (a few entries
+    per batch for big items): update() must still yield regularly, or siblings starve."""
+    from livenodes.components.bridges import bridge_stream
+
+    async def run():
+        bridge = Bridge_process()
+        ctr = iter(range(10**9))
+
+        def refill():  # always 5 new entries waiting, like batches of 160 KB items
+            bridge._inbox.extend((c, c) for c in [next(ctr) for _ in range(5)])
+
+        bridge._read_available = refill
+        ran = []
+
+        async def sibling():
+            ran.append(True)
+
+        asyncio.ensure_future(sibling())
+        for _ in range(bridge_stream._UPDATE_BUDGET * 2):
+            await bridge.update()
+            if ran:
+                break
+        assert ran, 'update() never yielded to the event loop'
+
+    asyncio.run(run())
+
+
+def test_process_bridge_batch_of_dropped_entries_still_delivers_end_of_stream():
+    """A whole read budget of entries failing to unpickle, then the end of stream in the same batch,
+    and nothing else coming: the rest of the batch must still be decoded."""
+    import queue as queue_mod
+    from livenodes.components.bridges import bridge_process
+
+    bridge = Bridge_process()
+    outbox = queue_mod.SimpleQueue()
+    for i in range(bridge_process._READ_ENTRIES):
+        outbox.put((i, _BreaksOnReceive()))
+    outbox.put((bridge_process._READ_ENTRIES, 'last'))
+    outbox.put((None, bridge_process.END_OF_STREAM))
+    bridge_process._feed(outbox, bridge._writer, 'test')
+    got, nones = drain(bridge)
+    assert got == [(bridge_process._READ_ENTRIES, 'last')] and nones == 1
+
+
+@pytest.mark.parametrize("blob", [b'\x01\x02', struct.pack('<Q', 100) + b'abc'], ids=['length', 'entry'])
+def test_process_bridge_truncated_frame_ends_the_stream(blob):
+    async def run():
+        bridge = Bridge_process()
+        bridge._writer.send_bytes(blob)
+        assert await asyncio.wait_for(bridge.update(), 1) is None
+        assert bridge.closed_and_empty() and bridge._pending is None
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(bridge.update(), 0.1)
 
     asyncio.run(run())

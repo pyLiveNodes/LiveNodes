@@ -29,10 +29,8 @@ _LENGTH_PLACEHOLDER = bytes(_LENGTH.size)
 # the receiver decodes at most this many entries per call before handing them out (the rest of a
 # batch stays pending), so one big batch can't keep its event loop busy for long
 _READ_ENTRIES = 256
-# At process exit the sender waits for its feeder to deliver what is queued (like multiprocessing.Queue),
-# but stops waiting once the receiver stopped, or when nothing could be sent for this many seconds
-# (receiver alive but not reading, e.g. it hangs)
-_EXIT_STALL_TIMEOUT = 30.0
+# At process exit the sender waits for its feeder to deliver what is queued (like multiprocessing.Queue)
+# until the receiver stopped; it checks that flag this often
 _EXIT_POLL = 0.05
 # with a selector event loop on Windows add_reader() would accept the pipe handle and select() fails
 _USE_ADD_READER = sys.platform != 'win32'
@@ -41,8 +39,25 @@ _STOP = object()  # tells the feeder thread to exit (put by the exit/GC finalize
 
 logger = logging.getLogger('livenodes')
 
+# every Bridge_process alive in this process (inherited by forked computer processes, see
+# release_unused_pipe_ends)
+_INSTANCES = weakref.WeakSet()
 
-def _feed(outbox, writer, name, progress):
+
+def release_unused_pipe_ends(process, bridges=None):
+    """Close the pipe ends this process doesn't use, for every Bridge_process (or the given bridges).
+
+    process: the process part of this process' location ('' for the main process, '2' for the computer
+    process of '2:1'). Called by a computer process when it starts (for every bridge it inherited) and by
+    the main process once all computer processes are forked (Graph.start_all). Afterwards only the
+    sender holds the write end and only the receiver the read end, so a receiver that dies shows up as a
+    broken pipe at the sender, and a sender that dies as the end of the stream at the receiver."""
+    for bridge in list(_INSTANCES if bridges is None else bridges):
+        if isinstance(bridge, Bridge_process):
+            bridge.release_unused_ends(process)
+
+
+def _feed(outbox, writer, name):
     """Feeder thread (sender process): pickles queued entries and writes them in batches.
 
     Runs in its own thread like multiprocessing.Queue's feeder, so put() and close() never block the
@@ -58,7 +73,7 @@ def _feed(outbox, writer, name, progress):
     Exits after sending the end-of-stream marker (or on _STOP / when the receiver is gone) and closes
     its end of the pipe."""
     try:
-        _feed_batches(outbox, writer, name, progress)
+        _feed_batches(outbox, writer, name)
     finally:
         try:
             writer.close()
@@ -66,7 +81,7 @@ def _feed(outbox, writer, name, progress):
             pass
 
 
-def _feed_batches(outbox, writer, name, progress):
+def _feed_batches(outbox, writer, name):
     get, get_nowait = outbox.get, outbox.get_nowait
     entry = get()
     while True:
@@ -112,7 +127,6 @@ def _feed_batches(outbox, writer, name, progress):
                 # receiver gone (e.g. BrokenPipeError): nothing more can be sent
                 logger.error(f'{name}: could not send, receiver gone: {err!r}')
                 return
-            progress[0] += 1
         if done:
             return
         if entry is None:
@@ -133,10 +147,10 @@ class Bridge_process(Bridge_stream):
     # however: we might be lucky as the main thread never uses it / keeps it.
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        # created before the computers fork, so both ends are inherited by every process (a sender or
-        # receiver in a forked computer process drops the end it doesn't use, see ready_send / ready_recv)
+        # created before the computers fork, so both ends are inherited by every process (each drops the
+        # ends it doesn't use once all computer processes exist, see release_unused_pipe_ends)
         self._reader, self._writer = mp.Pipe(duplex=False)
-        self._creator_pid = os.getpid()
+        _INSTANCES.add(self)
         # shared memory flag, set by the receiver once it stopped reading (see stop_recv)
         self._recv_stopped = mp.RawValue('b', 0)
         # _from process: feeder state, created lazily by the process that sends (see _start_feeder)
@@ -145,7 +159,6 @@ class Bridge_process(Bridge_stream):
         self._feeder_pid = None
         # shared with the feeder / the exit-time finalizer (which must not reference the bridge itself)
         self._join_feeder = [True]
-        self._progress = [0]
         # _to thread: every writer end is closed, nothing can arrive anymore
         self._eof = False
         # _to thread: the part of a batch not decoded yet (memoryview, offset)
@@ -165,43 +178,34 @@ class Bridge_process(Bridge_stream):
         to_host, to_process, to_thread = parse_location(_to)
         return from_host == to_host, 5
 
-    def _may_close_unused_end(self):
-        # Only in a computer process forked after the bridge was made, and only when the other end lives
-        # in another process. The creating process keeps both ends: it may still fork the computer
-        # process that needs the other one.
-        if self._from is None or self._to is None or os.getpid() == self._creator_pid:
-            return False
-        return parse_location(self._from)[:2] != parse_location(self._to)[:2]
-
-    # _computer thread (sender process)
-    def ready_send(self):
-        # the sender never reads: drop this process' copy of the read end
-        if self._may_close_unused_end():
-            self._reader.close()
-
-    # _computer thread (receiver process)
-    def ready_recv(self):
-        # the receiver never writes: drop this process' copy of the write end
-        if self._may_close_unused_end():
+    def release_unused_ends(self, process):
+        """Close the ends the given process (location's process part) doesn't use: the read end unless it
+        receives, the write end unless it sends (see release_unused_pipe_ends)."""
+        if self._from is None or self._to is None:
+            # not set up by a graph: the user manages the ends
+            return
+        if parse_location(self._from)[1] != process:
             self._writer.close()
+        if parse_location(self._to)[1] != process:
+            self._reader.close()
 
     # --- sender side ----------------------------------------------------------------------------
     def _start_feeder(self):
         self._outbox = queue.SimpleQueue()
         self._feeder_pid = os.getpid()
         # the thread gets no reference to the bridge, so the GC finalizer below can run
-        self._feeder = threading.Thread(target=_feed, args=(self._outbox, self._writer, str(self), self._progress),
+        self._feeder = threading.Thread(target=_feed, args=(self._outbox, self._writer, str(self)),
                                         name=f'Bridge_process feeder {id(self)}', daemon=True)
         self._feeder.start()
         # Like multiprocessing.Queue: at process exit, let the feeder send what is queued and join it, so
-        # no item is lost (cancel_join_thread() opts out; the wait ends early once the receiver stopped
-        # or nothing could be sent for _EXIT_STALL_TIMEOUT). Collecting the bridge only tells the feeder
-        # to stop. The join hangs off the thread object (alive threads are never collected), not the
+        # no item is lost (cancel_join_thread() opts out). The wait ends early once the receiver stopped;
+        # a receiver process that died breaks the pipe, which ends the feeder. Collecting the bridge only
+        # tells the feeder to stop. The join hangs off the thread object (alive threads are never collected), not the
         # bridge: on GC weakref callbacks run newest first, so a join attached to the bridge would wait
         # for a stop item that is only sent after it.
         util.Finalize(self, Bridge_process._finalize_stop, (self._outbox,), exitpriority=10)
         util.Finalize(self._feeder, Bridge_process._finalize_join,
-                      (weakref.ref(self._feeder), self._join_feeder, self._recv_stopped, self._progress),
+                      (weakref.ref(self._feeder), self._join_feeder, self._recv_stopped),
                       exitpriority=-5)
 
     @staticmethod
@@ -209,26 +213,14 @@ class Bridge_process(Bridge_stream):
         outbox.put(_STOP)
 
     @staticmethod
-    def _finalize_join(feeder_ref, join_feeder, recv_stopped, progress):
+    def _finalize_join(feeder_ref, join_feeder, recv_stopped):
         feeder = feeder_ref()
         if feeder is None or not join_feeder[0]:
             return
-        last, stalled = progress[0], 0.0
-        while True:
+        # A slow but live receiver gets everything, however long it takes (like multiprocessing.Queue).
+        # Stop waiting only once the receiver stopped reading: what is left can't be delivered then.
+        while feeder.is_alive() and not recv_stopped.value:
             feeder.join(_EXIT_POLL)
-            if not feeder.is_alive():
-                return
-            if recv_stopped.value:
-                # nobody reads anymore: what is left can't be delivered
-                return
-            if progress[0] != last:
-                last, stalled = progress[0], 0.0
-                continue
-            stalled += _EXIT_POLL
-            if stalled >= _EXIT_STALL_TIMEOUT:
-                logger.warning(f'Bridge_process: receiver took nothing for {_EXIT_STALL_TIMEOUT}s, '
-                               'exiting without delivering the remaining items')
-                return
 
     def cancel_join_thread(self):
         """Don't wait for unsent items at process exit (e.g. when the receiver is known to be gone)."""
@@ -260,9 +252,13 @@ class Bridge_process(Bridge_stream):
                     blob, offset = memoryview(reader.recv_bytes()), 0
                 end = len(blob)
                 while offset < end and budget > 0:
-                    (size,) = _LENGTH.unpack_from(blob, offset)
                     start = offset + _LENGTH.size
+                    if start > end:
+                        raise OSError('truncated frame (length)')
+                    (size,) = _LENGTH.unpack_from(blob, offset)
                     offset = start + size
+                    if offset > end:
+                        raise OSError('truncated frame (entry)')
                     budget -= 1
                     try:
                         # independent pickles (see _feed): each one on its own
@@ -276,7 +272,7 @@ class Bridge_process(Bridge_stream):
                     self._pending, self._pending_offset = None, 0
         except (EOFError, OSError) as err:
             # EOFError: every writer end is closed, nothing will come anymore. OSError: the pipe broke
-            # (e.g. the sender died in the middle of a message). Either way count it as the end of
+            # (e.g. the sender died in the middle of a message) or a message is malformed. Either way count it as the end of
             # stream (unless the marker came already) and never poll the pipe again.
             if not isinstance(err, EOFError):
                 logger.error(f'{self}: pipe broke, ending the stream: {err!r}')
@@ -290,6 +286,11 @@ class Bridge_process(Bridge_stream):
         # returning right away when data was waiting is fine: update() yields to the event loop regularly
         self._read_available()
         if self._inbox:
+            return
+        if self._pending is not None:
+            # every entry decoded so far was dropped, but the batch isn't done: continue with it (after
+            # letting others run) instead of waiting on the pipe, which may stay quiet
+            await asyncio.sleep(0)
             return
         loop = asyncio.get_running_loop()
         if self._eof:

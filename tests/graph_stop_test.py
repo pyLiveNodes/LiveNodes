@@ -2,6 +2,7 @@
 type, and error handling inside process()."""
 import logging
 import multiprocessing as mp
+import threading
 import time
 
 import numpy as np
@@ -90,12 +91,13 @@ class Slow_Count(Node):
     ports_in = Ports_array()
     ports_out = Ports_none()
 
-    def __init__(self, name='Slow_Count', **kwargs):
+    def __init__(self, name='Slow_Count', delay=0.005, **kwargs):
         super().__init__(name, **kwargs)
         self.count = mp.Value('q', 0)
+        self.delay = delay
 
     def process(self, data, **kwargs):
-        time.sleep(0.005)
+        time.sleep(self.delay)
         self.count.value += 1
 
 
@@ -141,3 +143,59 @@ def test_error_in_process_is_logged_and_processing_continues(caplog, should_time
     g.stop_all()
     assert out.get_state_and_close() == [0, 1, 2, 4, 5, 6, 7, 8, 9]
     assert 'process failed on purpose' in caplog.text
+
+
+def _feeder_threads():
+    return [t for t in threading.enumerate() if t.name.startswith('Bridge_process feeder')]
+
+
+def test_stop_all_unblocks_a_main_process_sender():
+    """The sender runs in the main process (a thread computer) with a full pipe when the graph is
+    stopped: once the receiver's process is gone its feeder must not stay blocked (the main process may
+    live on and run further graphs, e.g. LN-Studio)."""
+    before = set(_feeder_threads())
+    src = Endless_Big(name='Src', compute_on='1')
+    sink = Slow_Count(name='Sink', compute_on='2:1')
+    sink.add_input(src, emit_port=src.ports_out.data, recv_port=sink.ports_in.data)
+    g = Graph(start_node=src)
+    g.start_all(start_timeout=10, stop_timeout=10, close_timeout=10)
+    deadline = time.monotonic() + 10
+    while sink.count.value < 20 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sink.count.value >= 20
+    t = time.monotonic()
+    g.stop_all()
+    assert time.monotonic() - t < 5
+    assert_children_exit(timeout=10)
+    deadline = t + 5
+    while set(_feeder_threads()) - before and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not set(_feeder_threads()) - before, 'feeder still blocked after the receiver process exited'
+
+
+class Big_Burst(Producer):
+    """A finite burst of big items, much faster than the sink takes them."""
+    ports_in = Ports_none()
+    ports_out = Ports_array()
+
+    def __init__(self, name='Big_Burst', n=40, **kwargs):
+        super().__init__(name, **kwargs)
+        self.n = n
+
+    def _run(self):
+        for i in range(self.n):
+            yield self.ret(data=np.full(20_000, float(i)))
+
+
+def test_slow_receiver_gets_everything_after_the_sender_finished():
+    """The sender process finishes long before the slow receiver: it must wait at exit until every item
+    is delivered (no data loss, like multiprocessing.Queue)."""
+    src = Big_Burst(name='Src', n=40, compute_on='2:1')
+    sink = Slow_Count(name='Sink', compute_on='1:1', delay=0.03)
+    sink.add_input(src, emit_port=src.ports_out.data, recv_port=sink.ports_in.data)
+    g = Graph(start_node=src)
+    g.start_all(start_timeout=10, stop_timeout=10, close_timeout=10)
+    g.join_all(timeout=30)
+    g.stop_all()
+    assert sink.count.value == 40
+    assert_children_exit(timeout=10)

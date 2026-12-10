@@ -5,6 +5,14 @@ from .cmp_thread import Processor_threads
 # fork context (events and queues are handed to the child as Process arguments)
 MP_CTX = mp.get_context('fork')
 
+def _process_child_main(location, *args):
+    # The process inherited every bridge alive in the parent: drop the pipe ends it doesn't use (only the
+    # sender may hold a write end and only the receiver a read end, see release_unused_pipe_ends)
+    from livenodes.components.bridges import release_unused_pipe_ends
+    release_unused_pipe_ends(location)
+    child_main(location, *args)
+
+
 class Processor_process(Processor_base):
     successor = Processor_threads.group_factory
 
@@ -25,8 +33,8 @@ class Processor_process(Processor_base):
         return MP_CTX.Queue()
 
     def _make_worker(self, args, name):
-        # spawn a child process using the shared child_main entrypoint
-        return MP_CTX.Process(target=child_main, args=args, name=name)
+        # a child process running the shared child_main entrypoint
+        return MP_CTX.Process(target=_process_child_main, args=args, name=name)
 
     def _kill_worker(self):
         if self.worker and self.worker.is_alive():
