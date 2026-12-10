@@ -5,7 +5,10 @@ ctr ordering and a checksum), so a "fast" run that drops or reorders messages fa
 looking good. The graphs are also used by tests/hot_path_test.py with small sizes.
 """
 import multiprocessing as mp
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 import time
 
 import numpy as np
@@ -61,10 +64,15 @@ class Result:
         self.checksum = mp.Value('d', 0.0, lock=False)
         self.latency_sum = mp.Value('d', 0.0, lock=False)
         self.latency_max = mp.Value('d', 0.0, lock=False)
+        self.synced = mp.Value('b', 1, lock=False)
+        # perf_counter() when the sink got its first and last message (steady-state window)
+        self.first_t = mp.Value('d', 0.0, lock=False)
+        self.last_t = mp.Value('d', 0.0, lock=False)
 
     def read(self):
         return dict(count=self.count.value, ordered=bool(self.ordered.value), checksum=self.checksum.value,
-                    latency_sum=self.latency_sum.value, latency_max=self.latency_max.value)
+                    latency_sum=self.latency_sum.value, latency_max=self.latency_max.value,
+                    synced=bool(self.synced.value), first_t=self.first_t.value, last_t=self.last_t.value)
 
 
 # --- nodes --------------------------------------------------------------------------------------
@@ -185,8 +193,14 @@ class Bench_Sink(Node):
         self._checksum = 0.0
         self._lat_sum = 0.0
         self._lat_max = 0.0
+        self._synced = True
+        self._first_t = None
+        self._last_t = None
 
     def process(self, data, _ctr=None, **kwargs):
+        self._last_t = time.perf_counter()
+        if self._first_t is None:
+            self._first_t = self._last_t
         if _ctr <= self._last:
             self._ordered = False
         self._last = _ctr
@@ -204,13 +218,19 @@ class Bench_Sink(Node):
         r.checksum.value = self._checksum
         r.latency_sum.value = self._lat_sum
         r.latency_max.value = self._lat_max
+        r.synced.value = int(self._synced)
+        if self._first_t is not None:
+            r.first_t.value = self._first_t
+            r.last_t.value = self._last_t
 
 
 class Bench_Sink_Annot(Bench_Sink):
     ports_in = Ports_data_annot()
 
     def process(self, data, annot, _ctr=None, **kwargs):
-        assert annot == _ctr % 3, f"annotation out of sync: ctr {_ctr}, annot {annot}"
+        if annot != _ctr % 3:
+            # data and annotation of different ctrs were synced (checked explicitly: asserts vanish with -O)
+            self._synced = False
         return super().process(data, _ctr=_ctr)
 
 
@@ -231,14 +251,15 @@ def _loc(placement, i, n_nodes):
     raise ValueError(placement)
 
 
-def build_chain(n, depth=20, placement=''):
+def build_chain(n, depth=20, placement='', should_time=False):
     result = Result()
-    nodes = [Bench_Source(name='Source', n=n, compute_on=_loc(placement, 0, depth + 2))]
+    nodes = [Bench_Source(name='Source', n=n, compute_on=_loc(placement, 0, depth + 2), should_time=should_time)]
     for d in range(depth):
-        node = Bench_Pass(name=f'Pass{d}', compute_on=_loc(placement, d + 1, depth + 2))
+        node = Bench_Pass(name=f'Pass{d}', compute_on=_loc(placement, d + 1, depth + 2), should_time=should_time)
         node.add_input(nodes[-1], emit_port=nodes[-1].ports_out.data, recv_port=node.ports_in.data)
         nodes.append(node)
-    sink = Bench_Sink(name='Sink', result=result, compute_on=_loc(placement, depth + 1, depth + 2))
+    sink = Bench_Sink(name='Sink', result=result, compute_on=_loc(placement, depth + 1, depth + 2),
+                      should_time=should_time)
     sink.add_input(nodes[-1], emit_port=nodes[-1].ports_out.data, recv_port=sink.ports_in.data)
     expected = dict(count=n, checksum=float(sum(range(n)) + n * depth), messages=n * (depth + 1))
     return nodes[0], result, expected
@@ -259,7 +280,7 @@ def build_fan(n, placement=''):
     return src, result, expected
 
 
-def build_realistic(n, placement='', rate=None):
+def build_realistic(n, placement='', rate=None, should_time=False):
     """source (data + annotation, chunks of 20 samples x 8 channels) -> window -> features ->
     classifier -> sink. placement 'processes' puts the source in its own process (like a sensor
     reader) and the processing chain in another."""
@@ -270,11 +291,12 @@ def build_realistic(n, placement='', rate=None):
         locs = ['1', '2', '2', '2', '2']
     else:
         locs = [''] * 5
-    src = Bench_Source_Annot(name='Sensor', n=n, shape=(1, 20, 8), rate=rate, compute_on=locs[0])
-    win = Bench_Window(name='Window', compute_on=locs[1])
-    fts = Bench_Features(name='Features', compute_on=locs[2])
-    clf = Bench_Classify(name='Classify', compute_on=locs[3])
-    sink = Bench_Sink_Annot(name='Sink', result=result, timestamped=rate is not None, compute_on=locs[4])
+    t = dict(should_time=should_time)
+    src = Bench_Source_Annot(name='Sensor', n=n, shape=(1, 20, 8), rate=rate, compute_on=locs[0], **t)
+    win = Bench_Window(name='Window', compute_on=locs[1], **t)
+    fts = Bench_Features(name='Features', compute_on=locs[2], **t)
+    clf = Bench_Classify(name='Classify', compute_on=locs[3], **t)
+    sink = Bench_Sink_Annot(name='Sink', result=result, timestamped=rate is not None, compute_on=locs[4], **t)
     prev = src
     for node in (win, fts, clf, sink):
         node.add_input(prev, emit_port=prev.ports_out.data, recv_port=node.ports_in.data)
@@ -297,6 +319,9 @@ SCENARIOS = {
     # paced at 200 msgs/s (4000 samples/s in chunks of 20): wall time is fixed by the rate, the
     # interesting numbers are the end-to-end latency and the CPU time
     'realistic_rate_processes': (build_realistic, dict(placement='processes', rate=200), 400),
+    # nodes created with should_time=True, as LN-Studio loads every pipeline (process() timed per call)
+    'chain_local_timed': (build_chain, dict(placement='', should_time=True), 5_000),
+    'realistic_processes_timed': (build_realistic, dict(placement='processes', should_time=True), 5_000),
 }
 
 
@@ -341,6 +366,8 @@ def run_scenario(name, n=None, timeout=600):
 
     def cpu():
         # this process plus its (joined) computer processes
+        if resource is None:
+            return time.process_time()
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         return time.process_time() + children.ru_utime + children.ru_stime
 
@@ -356,10 +383,15 @@ def run_scenario(name, n=None, timeout=600):
     cpu1 = cpu()
 
     res = result.read()
-    ok = finished and res['count'] == expected['count'] and res['ordered']
+    ok = finished and res['count'] == expected['count'] and res['ordered'] and res['synced']
     if expected['checksum'] is not None:
         ok = ok and abs(res['checksum'] - expected['checksum']) < 1e-6 * max(1.0, abs(expected['checksum']))
     run_time = t2 - t1
+    # steady state: from the sink's first to its last message, i.e. without start-up and the fixed time
+    # it takes a finished graph to notice and shut down
+    window = res['last_t'] - res['first_t']
+    count = res['count']
+    steady = expected['messages'] * (count - 1) / count / window if count > 1 and window > 0 else None
     return dict(
         scenario=name,
         n=n,
@@ -371,6 +403,9 @@ def run_scenario(name, n=None, timeout=600):
         teardown_s=t3 - t2,
         total_s=t3 - t0,
         msgs_per_s=expected['messages'] / run_time if run_time > 0 else float('inf'),
+        steady_msgs_per_s=steady,
+        fixed_s=run_time - window if count > 1 else None,
+        multiprocess=kwargs.get('placement') == 'processes',
         cpu_s=cpu1 - cpu0,
         latency_mean_ms=1000 * res['latency_sum'] / max(res['count'], 1),
         latency_max_ms=1000 * res['latency_max'],

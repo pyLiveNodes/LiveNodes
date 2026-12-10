@@ -10,7 +10,8 @@
 
 Each scenario runs in a fresh interpreter so that one scenario's leftovers (threads, managers, logging
 handlers) can't skew the next. Reported: run time (start signal -> all computers joined), messages per
-second over all connections, setup and teardown time, and for paced scenarios the end-to-end latency.
+second over all connections (end to end, and steady state between the sink's first and last message),
+setup and teardown time, CPU time, the user-code floor, and for paced scenarios the end-to-end latency.
 """
 import argparse
 import json
@@ -61,34 +62,47 @@ def run_one(name, n, timeout, src=None):
 def fmt_row(r, label=''):
     lat = f"{r['latency_mean_ms']:.2f}/{r['latency_max_ms']:.1f}" if r['latency_max_ms'] else '-'
     floor = f"{r['floor_s']:.3f}" if r.get('floor_s') is not None else '-'
+    steady = f"{r['steady_msgs_per_s']:,.0f}" if r.get('steady_msgs_per_s') else '-'
     return (f"{label + r['scenario']:<32} {r['n']:>7} {'ok' if r['ok'] else 'FAIL':>4} {r['run_s']:>9.3f} "
-            f"{r['msgs_per_s']:>12,.0f} {floor:>9} {r['setup_s']:>7.2f} {r['teardown_s']:>8.2f} {lat:>12}")
+            f"{r['msgs_per_s']:>12,.0f} {steady:>12} {floor:>9} {r['setup_s']:>7.2f} {r['teardown_s']:>8.2f} {lat:>12}")
 
 
-HEADER = (f"{'scenario':<32} {'n':>7} {'ok':>4} {'run [s]':>9} {'msgs/s':>12} {'floor [s]':>9} {'setup':>7} "
-          f"{'teardown':>8} {'lat ms':>12}")
+HEADER = (f"{'scenario':<32} {'n':>7} {'ok':>4} {'run [s]':>9} {'msgs/s':>12} {'steady':>12} {'floor [s]':>9} "
+          f"{'setup':>7} {'teardown':>8} {'lat ms':>12}")
 
 
 def speedup_table(pairs):
-    """pairs: [(baseline, after)] -> markdown table"""
-    lines = ["| scenario | n | baseline run [s] | after run [s] | baseline msgs/s | after msgs/s | speedup | "
-             "user-code floor [s] | framework overhead baseline -> after [s] | overhead reduction | CPU [s] baseline -> after |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    """pairs: [(baseline, after)] -> markdown table
+
+    - speedup: end-to-end run time (start -> all computers joined)
+    - steady: messages/s between the sink's first and last message, i.e. without start-up and the fixed
+      time a finished graph takes to notice and shut down (shown separately as "fixed")
+    - overhead reduction: (run - user-code floor) before / after. Only for single-process scenarios: the
+      floor is single-core time, multi-process runs can overlap it (see CPU time instead)."""
+    lines = ["| scenario | n | run [s] baseline -> after | speedup | steady msgs/s baseline -> after | steady speedup | "
+             "fixed start/stop [s] baseline -> after | user-code floor [s] | overhead reduction | CPU [s] baseline -> after |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for b, r in pairs:
-        speed = r['msgs_per_s'] / b['msgs_per_s']
+        speed = b['run_s'] / r['run_s']
+        sb, sa = b.get('steady_msgs_per_s'), r.get('steady_msgs_per_s')
+        steady = f"{sb:,.0f} -> {sa:,.0f}" if sb and sa else '-'
+        steady_x = f"{sa / sb:.1f}x" if sb and sa else '-'
+        fb, fa = b.get('fixed_s'), r.get('fixed_s')
+        fixed = f"{fb:.2f} -> {fa:.2f}" if fb is not None and fa is not None else '-'
         floor = r.get('floor_s')
-        if floor is not None:
+        fl = f"{floor:.3f}" if floor is not None else '-'
+        if floor is not None and not r.get('multiprocess'):
             ob, oa = b['run_s'] - floor, r['run_s'] - floor
-            over = f"{ob:.3f} -> {oa:.3f}"
             red = f"{ob / oa:.1f}x" if oa > 0 else 'n/a'
-            fl = f"{floor:.3f}"
+        elif floor is not None:
+            red = 'n/a (multi-process)'
         else:
-            over, red, fl = '-', '-', '-'
+            red = '-'
         cpu = f"{b['cpu_s']:.2f} -> {r['cpu_s']:.2f}" if 'cpu_s' in b and 'cpu_s' in r else '-'
-        lines.append(f"| {r['scenario']} | {r['n']} | {b['run_s']:.3f} | {r['run_s']:.3f} | {b['msgs_per_s']:,.0f} | "
-                     f"{r['msgs_per_s']:,.0f} | {speed:.1f}x | {fl} | {over} | {red} | {cpu} |")
+        lines.append(f"| {r['scenario']} | {r['n']} | {b['run_s']:.3f} -> {r['run_s']:.3f} | {speed:.1f}x | {steady} | "
+                     f"{steady_x} | {fixed} | {fl} | {red} | {cpu} |")
         if r['latency_max_ms']:
-            lines.append(f"| {r['scenario']} latency mean/max [ms] | | {b['latency_mean_ms']:.2f} / {b['latency_max_ms']:.1f} | "
+            lines.append(f"| {r['scenario']} latency mean/max [ms] | | {b['latency_mean_ms']:.2f} / {b['latency_max_ms']:.1f} -> "
                          f"{r['latency_mean_ms']:.2f} / {r['latency_max_ms']:.1f} | | | | | | | |")
     return '\n'.join(lines)
 
