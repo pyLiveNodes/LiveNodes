@@ -282,7 +282,7 @@ class Node(Connectionist, Logger, Serializer):
         for queue in self.data_storage.in_bridges.values():
             # self.debug(str(queue))
             subscribe = getattr(queue, 'subscribe', None)
-            if subscribe is not None:
+            if subscribe is not None and type(self)._await_input is Node._await_input:
                 # the bridge calls _on_input itself: no task and future per message
                 self.bridge_listeners.append(subscribe(self._on_input, self._loop))
             else:

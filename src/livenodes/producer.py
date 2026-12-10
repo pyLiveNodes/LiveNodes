@@ -91,12 +91,16 @@ class Producer(Node, abstract_class=True):
         # Wait for the production loop to wrap up, but only from another thread: the loop runs as a
         # task on this node's event loop, so blocking that thread can't let it finish. stop() normally
         # runs there (also via _finish() from the production loop itself, before finished_event is set),
-        # where this wait used to always run into its 1 s timeout.
-        if th.get_ident() != self._loop_thread:
+        # where this wait used to always run into its 1 s timeout. (Not started: nothing to wait for.)
+        if self._loop_thread is not None and th.get_ident() != self._loop_thread:
             self.finished_event.wait(timeout=1)
 
-    def _onstart(self):
+    def start(self):
+        # start() runs on the thread of this node's event loop (also for subclasses overriding _onstart)
         self._loop_thread = th.get_ident()
+        super().start()
+
+    def _onstart(self):
         self.stop_event.clear()
         self.finished_event.clear()
 

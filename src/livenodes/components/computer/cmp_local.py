@@ -74,9 +74,12 @@ def local_child_main(location, successor, successor_args,
             stop_complete.set()
             await loop.run_in_executor(None, close_request.wait)
         else:
-            # we will set the stop_request ourselves and then reset, as we cannot cancel the loop.run_in_executor(None, stop_request.wait) otherwise
+            # set the stop_request ourselves, as we cannot cancel the loop.run_in_executor(None, stop_request.wait) otherwise.
+            # Don't clear it again: the executor thread may not have entered wait() yet and would then block
+            # forever (and with it the interpreter exit, which joins executor threads). The events belong to
+            # this run only.
             stop_request.set()
-            stop_request.clear()
+            await stop_future
             # we did not need to stop, but we can still signal completion
             stop_complete.set()
         # cancel any still-pending tasks
