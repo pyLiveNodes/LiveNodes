@@ -93,6 +93,11 @@ class Multiprocessing_Data_Storage(Logger):
         for b in self.out_bridges[output_channel]:
             b.put(ctr, data)
 
+    # _to thread: the node stopped receiving (finished or interrupted)
+    def stop_receiving(self):
+        for bridge in self.in_bridges.values():
+            bridge.stop_recv()
+
     # _from thread
     def close_bridges(self):
         # close all bridges we put data into

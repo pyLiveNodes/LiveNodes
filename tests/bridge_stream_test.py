@@ -308,3 +308,196 @@ def test_process_bridge_collected_without_close_does_not_hang():
     assert not t.is_alive(), "collecting the bridge blocked"
     result['feeder'].join(5)
     assert not result['feeder'].is_alive()
+
+
+def _fail_on_load():
+    raise ValueError('cannot be rebuilt on the receiving side')
+
+
+class _BreaksOnReceive:
+    """Pickles fine, fails to unpickle."""
+
+    def __reduce__(self):
+        return (_fail_on_load, ())
+
+
+def test_process_bridge_entry_failing_to_unpickle_drops_only_itself():
+    """One batch (one pipe message) holding a bad entry between good ones and the end of stream: only
+    the bad entry is lost."""
+    import queue as queue_mod
+    from livenodes.components.bridges import bridge_process
+
+    bridge = Bridge_process()
+    outbox = queue_mod.SimpleQueue()
+    for entry in [(0, 'a'), (1, _BreaksOnReceive()), (2, 'c'), (None, bridge_process.END_OF_STREAM)]:
+        outbox.put(entry)
+    # run the feeder synchronously: it batches everything queued into one message and exits after the marker
+    progress = [0]
+    bridge_process._feed(outbox, bridge._writer, 'test', progress)
+    assert progress == [1]
+    got, nones = drain(bridge)
+    assert got == [(0, 'a'), (2, 'c')] and nones == 1
+
+
+def test_process_bridge_broken_pipe_counts_as_end_of_stream():
+    """recv_bytes() raising OSError (sender died in the middle of a message) ends the stream once."""
+
+    class Broken:
+        def poll(self, *args):
+            return True
+
+        def recv_bytes(self):
+            raise OSError('got end of file during message')
+
+        def fileno(self):
+            raise AssertionError('must not wait on a broken pipe')
+
+    async def run():
+        bridge = Bridge_process()
+        bridge._reader = Broken()
+        assert await asyncio.wait_for(bridge.update(), 1) is None
+        assert bridge.closed_and_empty()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(bridge.update(), 0.1)
+
+    asyncio.run(run())
+
+
+def test_process_bridge_decodes_big_batches_in_parts():
+    """A batch larger than _READ_ENTRIES is handed out in parts (the rest stays pending), in order."""
+    import queue as queue_mod
+    from livenodes.components.bridges import bridge_process
+
+    n = bridge_process._READ_ENTRIES * 2 + 10
+    bridge = Bridge_process()
+    outbox = queue_mod.SimpleQueue()
+    for i in range(n):
+        outbox.put((i, i))
+    outbox.put((None, bridge_process.END_OF_STREAM))
+    bridge_process._feed(outbox, bridge._writer, 'test', [0])
+    bridge._read_available()
+    assert len(bridge._inbox) == bridge_process._READ_ENTRIES
+    assert bridge._pending is not None
+    got, nones = drain(bridge)
+    assert got == [(i, i) for i in range(n)] and nones == 1
+
+
+def _ready_and_report(bridge, role, out):
+    getattr(bridge, f'ready_{role}')()
+    out.put((bridge._reader.closed, bridge._writer.closed))
+
+
+@pytest.mark.parametrize("locs, role, expected", [
+    (('2:1', '1:1'), 'send', (True, False)),   # sender drops the read end
+    (('2:1', '1:1'), 'recv', (False, True)),   # receiver drops the write end
+    (('2:1', '1'), 'recv', (False, True)),     # receiver on a thread of the main process
+    (('1:1', '1:2'), 'send', (False, False)),  # both ends in one process: keep both
+])
+def test_process_bridge_closes_unused_pipe_ends_in_computer_processes(locs, role, expected):
+    bridge = Bridge_process(_from=locs[0], _to=locs[1])
+    out = mp.get_context('fork').SimpleQueue()
+    p = mp.get_context('fork').Process(target=_ready_and_report, args=(bridge, role, out))
+    p.start()
+    assert out.get() == expected
+    p.join(5)
+
+
+def test_process_bridge_creating_process_keeps_both_ends():
+    """The process that made the bridge may still fork the computer that needs the other end."""
+    bridge = Bridge_process(_from='2:1', _to='1')
+    bridge.ready_recv()
+    bridge.ready_send()
+    assert not bridge._reader.closed and not bridge._writer.closed
+
+
+def _blocked_feeder_bridge():
+    """A bridge whose feeder is stuck: more queued than the pipe holds, and nobody reads."""
+    bridge = Bridge_process()
+    for i in range(8):
+        bridge.put(i, np.zeros(20_000))  # 160 KB each, the pipe holds 64 KB
+    time.sleep(0.2)
+    assert bridge._feeder.is_alive()
+    return bridge
+
+
+def test_process_bridge_exit_join_ends_once_receiver_stopped():
+    bridge = _blocked_feeder_bridge()
+    bridge.stop_recv()  # what the receiving node does when it stops (in its own process)
+    t = time.perf_counter()
+    Bridge_process._finalize_join(lambda: bridge._feeder, bridge._join_feeder, bridge._recv_stopped,
+                                  bridge._progress)
+    assert time.perf_counter() - t < 1
+    bridge.cancel_join_thread()
+
+
+def test_process_bridge_exit_join_gives_up_without_progress(monkeypatch):
+    from livenodes.components.bridges import bridge_process
+    monkeypatch.setattr(bridge_process, '_EXIT_STALL_TIMEOUT', 0.3)
+    bridge = _blocked_feeder_bridge()
+    t = time.perf_counter()
+    Bridge_process._finalize_join(lambda: bridge._feeder, bridge._join_feeder, bridge._recv_stopped,
+                                  bridge._progress)
+    assert 0.25 < time.perf_counter() - t < 2
+    bridge.cancel_join_thread()
+
+
+def test_update_yields_to_the_loop_while_data_keeps_coming():
+    """A bridge that always has data ready must not keep its receiver from letting other tasks run."""
+    from livenodes.components.bridges import bridge_stream
+
+    async def run():
+        bridge = Bridge_local()
+        n = bridge_stream._UPDATE_BUDGET * 4
+        for i in range(n):
+            bridge.put(i, i)
+        ran_at = []
+
+        async def other():
+            ran_at.append(len(taken))
+
+        taken = []
+        asyncio.ensure_future(other())
+        for _ in range(n):
+            taken.append(await bridge.update())
+        assert taken == list(range(n))
+        assert ran_at and ran_at[0] < n
+
+    asyncio.run(run())
+
+
+def test_dispatch_keeps_delivering_after_a_callback_raised():
+    async def run():
+        loop = asyncio.get_running_loop()
+        errors = []
+        loop.set_exception_handler(lambda l, ctx: errors.append(ctx.get('exception')))
+        bridge = Bridge_local()
+        got = []
+
+        def on_input(ctr):
+            got.append(ctr)
+            if ctr == 0:
+                raise RuntimeError('callback failed')
+
+        bridge.subscribe(on_input, loop)
+        for i in range(3):
+            bridge.put(i, i)
+        bridge.close()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert got == [0, 1, 2, None]
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+
+    asyncio.run(run())
+
+
+def test_incomparable_ctrs_fall_back_to_scanning():
+    async def run():
+        bridge = Bridge_local()
+        bridge.put('a', 1)
+        bridge.put(2, 2)  # 2 < 'a' raises TypeError: no order to rely on, but no error either
+        assert await bridge.update() == 'a'
+        assert await bridge.update() == 2
+        assert not bridge._read_ascending
+        assert set(bridge._read) == {'a', 2}
+
+    asyncio.run(run())

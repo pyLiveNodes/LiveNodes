@@ -209,6 +209,11 @@ class Node(Connectionist, Logger, Serializer):
         for future in self.bridge_listeners:
             future.cancel()
         self.bridge_listeners = [] # in case this gets called multiple times
+        data_storage = getattr(self, 'data_storage', None)
+        if data_storage is not None:
+            # tell the input bridges nobody reads them anymore (lets senders in other processes exit
+            # without waiting to deliver what is left)
+            data_storage.stop_receiving()
 
         # close bridges telling the following nodes they will not receive input from us anymore
         for con in self.output_connections:
@@ -246,13 +251,6 @@ class Node(Connectionist, Logger, Serializer):
         while True:
             try:
                 ctr = await queue.update()
-                if ctr is None:
-                    # an input reached its end of stream: retry everything still waiting, since the
-                    # closed input no longer counts as required (see _should_process)
-                    for pending in self.data_storage.pending_ctrs():
-                        self._process(pending)
-                    continue
-                self._process(ctr)
             except asyncio.CancelledError:
                 break
             except EOFError:
@@ -260,13 +258,17 @@ class Node(Connectionist, Logger, Serializer):
             except Exception as err:
                 self.logger.exception(f'failed to execute _process in queue update')
                 self.error(err)
+                continue
+            self._on_input(ctr)
 
     # _computer thread
     def _on_input(self, ctr):
-        """Callback for bridges that push entries (see Bridge_local.subscribe); same handling as one
-        iteration of _await_input."""
+        """Handle one entry of an input bridge: called by _await_input, or directly by bridges that push
+        entries (see Bridge_local.subscribe)."""
         try:
             if ctr is None:
+                # an input reached its end of stream: retry everything still waiting, since the
+                # closed input no longer counts as required (see _should_process)
                 for pending in self.data_storage.pending_ctrs():
                     self._process(pending)
                 return

@@ -41,6 +41,12 @@ class Bridge(Logger):
     def close(self):
         raise NotImplementedError()
 
+    # called by mp_storage once the receiving node stopped (finished or interrupted): it reads nothing
+    # anymore, so a transport may stop holding on to undelivered items (e.g. at process exit)
+    # _to thread
+    def stop_recv(self):
+        pass
+
     # _from thread
     def put(self):
         raise NotImplementedError()

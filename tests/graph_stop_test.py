@@ -4,10 +4,24 @@ import logging
 import multiprocessing as mp
 import time
 
+import numpy as np
 import pytest
 
-from livenodes import Graph, Node, Producer
+from livenodes import Graph, Node, Producer, Ports_collection
+from livenodes.components.port import Port
 from tests.utils import Ports_simple, Ports_none, Save, Data
+
+
+def assert_children_exit(timeout=15):
+    """Every computer process must exit on its own (a leftover one would hang the interpreter exit)."""
+    deadline = time.monotonic() + timeout
+    for p in mp.active_children():
+        p.join(max(0.0, deadline - time.monotonic()))
+    alive = mp.active_children()
+    for p in alive:
+        p.kill()
+        p.join()
+    assert not alive, f'computer processes did not exit: {alive}'
 
 
 class Endless(Producer):
@@ -47,6 +61,60 @@ def test_stop_all_interrupts_running_graph(locs):
     t = time.perf_counter()
     g.stop_all()
     assert time.perf_counter() - t < 8
+    assert_children_exit()
+
+
+class Port_Array(Port):
+    example_values = [np.zeros(1)]
+
+    @classmethod
+    def check_value(cls, value):
+        return isinstance(value, np.ndarray), None
+
+
+class Ports_array(Ports_collection):
+    data: Port_Array = Port_Array("Data")
+
+
+class Endless_Big(Producer):
+    """Produces far faster than the sink takes, with items bigger than the pipe buffer (64 KB)."""
+    ports_in = Ports_none()
+    ports_out = Ports_array()
+
+    def _run(self):
+        while True:
+            yield self.ret(data=np.zeros(20_000))  # 160 KB
+
+
+class Slow_Count(Node):
+    ports_in = Ports_array()
+    ports_out = Ports_none()
+
+    def __init__(self, name='Slow_Count', **kwargs):
+        super().__init__(name, **kwargs)
+        self.count = mp.Value('q', 0)
+
+    def process(self, data, **kwargs):
+        time.sleep(0.005)
+        self.count.value += 1
+
+
+def test_stop_all_with_full_pipe_lets_every_process_exit():
+    """The sender's pipe is full and its feeder has a backlog when the graph is stopped: neither the
+    sender process nor the receiver may hang at exit waiting to deliver it."""
+    src = Endless_Big(name='Src', compute_on='2:1')
+    sink = Slow_Count(name='Sink', compute_on='1:1')
+    sink.add_input(src, emit_port=src.ports_out.data, recv_port=sink.ports_in.data)
+    g = Graph(start_node=src)
+    g.start_all(start_timeout=10, stop_timeout=10, close_timeout=10)
+    deadline = time.monotonic() + 10
+    while sink.count.value < 20 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sink.count.value >= 20
+    t = time.perf_counter()
+    g.stop_all()
+    assert time.perf_counter() - t < 8
+    assert_children_exit(timeout=10)
 
 
 class Failing(Node):
