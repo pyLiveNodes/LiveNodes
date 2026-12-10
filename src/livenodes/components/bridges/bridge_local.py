@@ -111,18 +111,21 @@ class Bridge_local(Bridge_stream):
         # schedules the next dispatch.
         self._dispatch_scheduled = False
         inbox = self._inbox
-        # At most _DISPATCH_MAX entries per loop turn, so a sender that keeps the inbox full (another
-        # thread) can't keep the receiving loop from running its other callbacks.
-        for _ in range(_DISPATCH_MAX):
-            if not inbox:
-                return
-            callback = self._subscriber
-            if callback is None:
-                return
-            callback(self._take())
-        if inbox and not self._dispatch_scheduled and self._subscriber is not None:
-            self._dispatch_scheduled = True
-            asyncio.get_running_loop().call_soon(self._dispatch)
+        try:
+            # At most _DISPATCH_MAX entries per loop turn, so a sender that keeps the inbox full (another
+            # thread) can't keep the receiving loop from running its other callbacks.
+            for _ in range(_DISPATCH_MAX):
+                if not inbox:
+                    return
+                callback = self._subscriber
+                if callback is None:
+                    return
+                callback(self._take())
+        finally:
+            # also when a callback raised: what is left (and the end of stream) must still be delivered
+            if inbox and not self._dispatch_scheduled and self._subscriber is not None:
+                self._dispatch_scheduled = True
+                asyncio.get_running_loop().call_soon(self._dispatch)
 
 
 def _resolve(waiter):

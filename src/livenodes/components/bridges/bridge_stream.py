@@ -7,6 +7,10 @@ from .bridge_abstract import Bridge
 # it has taken every item put before it. (A plain string so it survives pickling across processes.)
 END_OF_STREAM = "__livenodes_bridge_end_of_stream__"
 
+# update() yields to the event loop after this many entries handed out in a row, so a bridge that always
+# has data ready can't keep the receiving loop from running other nodes, bridges and the stop request
+_UPDATE_BUDGET = 128
+
 
 def is_end_of_stream(entry):
     ctr, item = entry
@@ -44,6 +48,8 @@ class Bridge_stream(Bridge):
         # scanning all of _read, which matters when this input runs far ahead of a sibling input.
         self._read_order = deque()
         self._read_ascending = True
+        # _to thread: entries handed out by update() since it last yielded
+        self._update_streak = 0
         # _from thread
         self._close_sent = False
 
@@ -118,7 +124,12 @@ class Bridge_stream(Bridge):
     # _to thread
     async def update(self):
         inbox = self._inbox
+        self._update_streak += 1
+        if self._update_streak >= _UPDATE_BUDGET:
+            self._update_streak = 0
+            await asyncio.sleep(0)
         while not inbox:
+            self._update_streak = 0
             await self._fill_inbox()
         return self._take()
 
@@ -135,8 +146,13 @@ class Bridge_stream(Bridge):
         itm_ctr, item = entry
         if self._read_ascending:
             order = self._read_order
-            if order and itm_ctr < order[-1]:
-                # out of order: discard_before() scans _read until it is empty again
+            try:
+                out_of_order = itm_ctr is None or (order and itm_ctr < order[-1])
+            except TypeError:
+                # ctrs that don't compare: no order to rely on
+                out_of_order = True
+            if out_of_order:
+                # discard_before() scans _read until it is empty again
                 self._read_ascending = False
                 order.clear()
             else:
