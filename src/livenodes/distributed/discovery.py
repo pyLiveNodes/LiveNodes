@@ -76,6 +76,9 @@ def unregister_local(fname):
 
 
 def _pid_alive(pid):
+    if pid <= 0:
+        # os.kill(0 / -1, 0) signals process groups, which always 'exist'
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -119,9 +122,12 @@ class UdpResponder:
     def __init__(self, name, host_id, tcp_port, bind='0.0.0.0', port=DISCOVERY_PORT):
         self.reply = REPLY_MAGIC + json.dumps(dict(name=name, id=host_id, port=tcp_port,
                                                    protocol=wire.PROTOCOL_VERSION)).encode()
-        if len(self.reply) >= MIN_REQUEST:
-            # names are user input: keep the no-amplification guarantee
-            self.reply = REPLY_MAGIC + json.dumps(dict(name=name[:64], id=host_id, port=tcp_port,
+        # names are user input: keep the no-amplification guarantee (counted in encoded bytes; non-ASCII
+        # characters are escaped to several bytes each)
+        cut = len(name)
+        while len(self.reply) >= MIN_REQUEST and cut > 0:
+            cut //= 2
+            self.reply = REPLY_MAGIC + json.dumps(dict(name=name[:cut], id=host_id, port=tcp_port,
                                                        protocol=wire.PROTOCOL_VERSION)).encode()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -190,6 +190,10 @@ class Node(Connectionist, Logger, Serializer):
         # -> then again this pattern might prove quite helpful in the future, ie try to connect to some sensor and disply "waiting" until all nodes are online and we can start
         #   -> prob. rather within the nodes..
         #   -> but when thinking about multiple network pcs this might make a lot of sense...
+        data_storage = getattr(self, 'data_storage', None)
+        if data_storage is not None and data_storage._net_out:
+            # network senders connect now, not in ready(): every computer of this process is forked by now
+            data_storage.start_sending()
         self._onstart()
 
     # TODO: currently this may be called multiple times: should we change that to ensure a single call?

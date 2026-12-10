@@ -43,7 +43,8 @@ class DecodeError(ValueError):
 
 
 def _dtype_str(dtype):
-    if dtype.kind not in _ALLOWED_KINDS or dtype.fields is not None or dtype.subdtype is not None:
+    if dtype.kind not in _ALLOWED_KINDS or dtype.fields is not None or dtype.subdtype is not None \
+            or dtype.itemsize == 0:
         raise EncodeError(f'numpy dtype {dtype} is not supported over the network')
     return dtype.str.encode('ascii')
 
@@ -53,7 +54,10 @@ def _check_dtype(raw):
         dtype = np.dtype(raw.decode('ascii'))
     except Exception as err:
         raise DecodeError(f'bad dtype {raw!r}') from err
-    if dtype.kind not in _ALLOWED_KINDS or dtype.fields is not None or dtype.subdtype is not None:
+    # itemsize 0 ('S0', 'U0'): numpy allocates such arrays as 'S1'/'U1', so a tiny payload could claim a
+    # huge shape with 0 data bytes
+    if dtype.kind not in _ALLOWED_KINDS or dtype.fields is not None or dtype.subdtype is not None \
+            or dtype.itemsize == 0:
         raise DecodeError(f'dtype {dtype} not allowed')
     return dtype
 
@@ -168,7 +172,8 @@ def decode(buf, allow_pickle=False):
         value, pos = _decode(mv, 0, allow_pickle, 0)
     except DecodeError:
         raise
-    except (struct.error, IndexError, UnicodeDecodeError, ValueError, TypeError) as err:
+    except (struct.error, IndexError, UnicodeDecodeError, ValueError, TypeError, OverflowError,
+            MemoryError, RecursionError) as err:
         raise DecodeError(f'malformed payload: {err!r}') from err
     if pos != len(mv):
         raise DecodeError(f'{len(mv) - pos} trailing bytes')

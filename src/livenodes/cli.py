@@ -35,13 +35,16 @@ def _cmd_token(args):
 
 
 def _cmd_run(args):
+    import importlib
     from . import Graph, Node
+    from .distributed.coordinator import env_default
     for module in args.imports:
-        __import__(module)
+        importlib.import_module(module)
     pipeline = Node.load(args.graph)
     graph = Graph(start_node=pipeline)
     distributed = None
-    if args.distributed or args.host or args.render_remote:
+    # any distributed option (or LIVENODES_DISTRIBUTED=1) makes the run distributed, with all options applied
+    if args.distributed or args.host or args.render_remote or args.no_local_compute or env_default():
         distributed = dict(hosts=tuple(args.host), render_remote=tuple(args.render_remote),
                            local_compute=not args.no_local_compute, allow_pickle=args.allow_pickle,
                            lan=not args.no_lan)

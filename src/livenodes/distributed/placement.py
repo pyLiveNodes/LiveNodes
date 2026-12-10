@@ -43,11 +43,12 @@ class HostDesc:
 def topo_order(names, edges):
     """Kahn's algorithm over node names; nodes on cycles are appended in name order."""
     parents = {n: set() for n in names}
-    children = {n: [] for n in names}
+    # sets: two connections between the same pair of nodes (two ports) are one dependency
+    children = {n: set() for n in names}
     for emit, recv in edges:
         if emit in parents and recv in parents and emit != recv:
             parents[recv].add(emit)
-            children[emit].append(recv)
+            children[emit].add(recv)
     remaining = {n: len(p) for n, p in parents.items()}
     ready = sorted(n for n, c in remaining.items() if c == 0)
     order = []

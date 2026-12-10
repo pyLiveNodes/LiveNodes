@@ -66,16 +66,23 @@ class HostServer:
 
         family = socket.AF_INET6 if ':' in self.bind else socket.AF_INET
         listener = socket.socket(family, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((self.bind, self.port))
-        listener.listen(16)
-        listener.settimeout(0.5)
-        self._listener = listener
-        self.port = listener.getsockname()[1]
-        if self.register:
-            self._registry_file = discovery.register_local(self.name, self.id, self.bind, self.port)
-        if self.lan:
-            self._udp = discovery.UdpResponder(self.name, self.id, self.port, port=self.udp_port).start()
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((self.bind, self.port))
+            listener.listen(16)
+            listener.settimeout(0.5)
+            self._listener = listener
+            self.port = listener.getsockname()[1]
+            if self.register:
+                self._registry_file = discovery.register_local(self.name, self.id, self.bind, self.port)
+            if self.lan:
+                self._udp = discovery.UdpResponder(self.name, self.id, self.port, port=self.udp_port).start()
+        except BaseException:
+            # e.g. the UDP port is taken: leave nothing behind
+            self._listener = None
+            listener.close()
+            self.stop()
+            raise
         self._thread = threading.Thread(target=self._accept_loop, name='livenodes host accept', daemon=True)
         self._thread.start()
         tls = ', TLS' if self._tls else ''
@@ -189,32 +196,41 @@ class HostServer:
             cmd += ['--import', module]
         if self.allow_pickle:
             cmd.append('--allow-pickle')
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ.copy(),
-                                start_new_session=False)
+        self._reap()
         with self._lock:
+            if self._stop.is_set():
+                raise RuntimeError('host is shutting down')
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ.copy(),
+                                    start_new_session=False)
             self._sessions.append(proc)
-        # the token goes through a pipe, never the command line
-        proc.stdin.write(self._token + b'\n')
-        proc.stdin.close()
-        deadline = time.monotonic() + SESSION_START_TIMEOUT
-        line = b''
-        fd = proc.stdout.fileno()
-        while not line.endswith(b'\n'):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or proc.poll() is not None:
-                proc.kill()
-                raise RuntimeError(f'session process failed to start (exit code {proc.poll()})')
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
-            if ready:
-                chunk = os.read(fd, 256)
-                if not chunk:
-                    continue
-                line += chunk
-        text = line.decode().strip()
-        if not text.startswith('LIVENODES_SESSION_PORT '):
+        try:
+            # the token goes through a pipe, never the command line
+            proc.stdin.write(self._token + b'\n')
+            proc.stdin.close()
+            # the session writes exactly one line to stdout (everything else it prints goes to stderr)
+            deadline = time.monotonic() + SESSION_START_TIMEOUT
+            line = b''
+            fd = proc.stdout.fileno()
+            while not line.endswith(b'\n'):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or proc.poll() is not None or len(line) > 256:
+                    raise RuntimeError(f'session process failed to start (exit code {proc.poll()})')
+                ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+                if ready:
+                    chunk = os.read(fd, 256)
+                    if not chunk:
+                        raise RuntimeError(f'session process closed its output (exit code {proc.poll()})')
+                    line += chunk
+            text = line.decode(errors='replace').strip()
+            if not text.startswith('LIVENODES_SESSION_PORT '):
+                raise RuntimeError(f'unexpected session output: {text!r}')
+            return int(text.split()[1])
+        except BaseException:
             proc.kill()
-            raise RuntimeError(f'unexpected session output: {text!r}')
-        return int(text.split()[1])
+            proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
 
 
 def FrameConnFromSock(sock, limits, allow_pickle=False, peer='coordinator'):

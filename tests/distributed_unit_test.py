@@ -73,6 +73,10 @@ def test_codec_pickle_only_when_allowed_on_both_sides():
     b'a\x03|O8\x00' + struct.pack('<Q', 8) + b'\x00' * 8,  # object dtype
     b'NN',  # trailing bytes
     b'l\x01\x00\x00\x00' * 200 + b'N',  # nested too deeply
+    # zero-itemsize dtypes: numpy would allocate 1 (S) or 4 (U) bytes per element for a payload of 0 bytes
+    b'a\x03|S0\x01' + struct.pack('<QQ', 10**9, 0),
+    b'a\x03<U0\x01' + struct.pack('<QQ', 10**9, 0),
+    b'a\x03<f8\x02' + struct.pack('<QQQ', 0, 2**63, 0),  # absurd shape with zero elements
 ])
 def test_codec_rejects_malformed(payload):
     with pytest.raises(codec.DecodeError):
@@ -358,7 +362,7 @@ def test_bridge_transfers_in_order_with_arrays():
     send, recv = _bridge_pair()
     lp = _Loop()
     try:
-        send.ready_send()
+        send.start_send()
         sent = [(i, {'x': np.full((3, 2), i, dtype=np.float32), 'names': ['a', 'b']}) for i in range(500)]
         for ctr, item in sent:
             send.put(ctr, item)
@@ -377,7 +381,7 @@ def test_bridge_unencodable_item_dropped_rest_delivered():
     send, recv = _bridge_pair()
     lp = _Loop()
     try:
-        send.ready_send()
+        send.start_send()
         send.put(0, 'ok')
         send.put(1, object())
         send.put(2, 'also ok')
@@ -393,7 +397,7 @@ def test_bridge_wrong_run_key_rejected():
     send, recv = _bridge_pair(limits=limits, send_key=b'x' * 32)
     lp = _Loop()
     try:
-        send.ready_send()
+        send.start_send()
         send.put(0, 'secret')
         send.close()
         # nothing is delivered, the receiver gives up after connect_timeout and ends the stream
@@ -414,7 +418,7 @@ def test_bridge_stray_connection_does_not_kill_it():
         stray.sendall(wire.frame(wire.DATA, b'not authenticated'))
         time.sleep(0.2)
         stray.close()
-        send.ready_send()
+        send.start_send()
         send.put(0, 'real')
         send.close()
         assert task.result(10) == [(0, 'real')]
@@ -457,7 +461,7 @@ def test_bridge_receiver_death_is_broken_pipe_at_sender():
     send, recv = _bridge_pair(limits=_limits(send_buffer=1 << 16))
     lp = _Loop()
     try:
-        send.ready_send()
+        send.start_send()
 
         async def take_one_then_stop():
             await asyncio.wait_for(recv.update(), 5)
@@ -482,7 +486,7 @@ def test_bridge_backpressure_bounds_memory():
     send, recv = _bridge_pair(limits=limits)
     lp = _Loop()
     try:
-        send.ready_send()
+        send.start_send()
         item = b'z' * 10_000
         for i in range(400):
             send.put(i, item)  # never blocks
@@ -549,7 +553,7 @@ def test_bridge_over_tls(tmp_path, monkeypatch):
     send, recv = _bridge_pair()
     lp = _Loop()
     try:
-        send.ready_send()
+        send.start_send()
         for i in range(50):
             send.put(i, np.arange(i))
         send.close()
@@ -573,5 +577,256 @@ def test_tls_mismatch_is_rejected(tmp_path, monkeypatch):
         with pytest.raises((ConnectionError, OSError, auth.AuthError)):
             auth.connect('127.0.0.1', recv.port, b'k' * 32, b'data|b9', 1, tls_ctx=None)
         assert task.result(10) == []
+    finally:
+        lp.close()
+
+
+# === review follow-ups: deadlines, token edge cases, TLS from several threads, bridge accept ==========
+def test_handshake_deadline_bounds_a_trickling_peer():
+    """A peer sending one byte at a time can't hold the handshake open past its timeout."""
+    a, b = _pair()
+    errors = {}
+
+    def server():
+        try:
+            auth.server_handshake(a, auth.derive_key('k'), b'control', 0.6)
+        except Exception as err:
+            errors['server'] = err
+    start = time.monotonic()
+    t = threading.Thread(target=server)
+    t.start()
+    wire.recv_frame(b, wire.PRE_AUTH_MAX_FRAME)  # the challenge
+    b.sendall(wire.HEADER.pack(wire.AUTH, 64))
+    for _ in range(20):
+        if not t.is_alive():
+            break
+        try:
+            b.sendall(b'x')
+        except OSError:
+            break
+        time.sleep(0.1)
+    t.join(5)
+    elapsed = time.monotonic() - start
+    a.close()
+    b.close()
+    assert isinstance(errors.get('server'), (socket.timeout, TimeoutError)), errors
+    assert elapsed < 1.5, elapsed
+
+
+def test_token_edge_cases(tmp_path, monkeypatch):
+    monkeypatch.setenv('LIVENODES_TOKEN', '   ')  # blank: ignored, falls through to the file
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('LIVENODES_TOKEN_FILE', 'token')  # bare file name (no directory part)
+    token, created = auth.load_token(create=True)
+    assert created and token
+    assert auth.load_token() == (token, False)
+    # an existing empty file is an error, not a crash
+    (tmp_path / 'empty').write_text('')
+    monkeypatch.setenv('LIVENODES_TOKEN_FILE', 'empty')
+    with pytest.raises(auth.AuthError, match='empty'):
+        auth.load_token(create=True)
+
+
+def test_topo_order_parallel_edges():
+    # A -> B twice (two ports) and C -> B: B comes after both A and C
+    order = placement.topo_order(['A', 'B', 'C'], [('A', 'B'), ('A', 'B'), ('C', 'B')])
+    assert order['B'] > order['A'] and order['B'] > order['C']
+
+
+def test_udp_reply_stays_small_for_non_ascii_names():
+    responder = discovery.UdpResponder('\U0001F600' * 64, 'x' * 32, 1234, bind='127.0.0.1', port=0)
+    try:
+        assert len(responder.reply) < discovery.MIN_REQUEST
+    finally:
+        responder.sock.close()
+
+
+def test_pid_alive_rejects_process_groups():
+    assert not discovery._pid_alive(0)
+    assert not discovery._pid_alive(-1)
+    assert discovery._pid_alive(os.getpid())
+
+
+def _tls_env(monkeypatch, ca):
+    monkeypatch.setenv('LIVENODES_TLS_CERT', str(ca / 'node.pem'))
+    monkeypatch.setenv('LIVENODES_TLS_KEY', str(ca / 'node.key'))
+    monkeypatch.setenv('LIVENODES_TLS_CA', str(ca / 'ca.pem'))
+
+
+def test_tls_control_connection_from_several_threads(tmp_path, monkeypatch):
+    """Control connections read in one thread while several others send: over TLS that must neither
+    corrupt the stream nor fail (an ssl.SSLSocket may not be used like that, see auth.TLSSocket)."""
+    _tls_env(monkeypatch, _make_ca(tmp_path))
+    key = auth.derive_key('k')
+    listener = socket.create_server(('127.0.0.1', 0))
+    port = listener.getsockname()[1]
+    accepted = {}
+
+    def server():
+        raw, _ = listener.accept()
+        accepted['sock'] = auth.accept_wrap(raw, key, b'control', 5, auth.server_tls_context())
+    t = threading.Thread(target=server)
+    t.start()
+    client = auth.connect('127.0.0.1', port, key, b'control', 5, auth.client_tls_context())
+    t.join(10)
+    listener.close()
+    assert isinstance(client, auth.TLSSocket)
+    conns = [wire.FrameConn(client, 1 << 24), wire.FrameConn(accepted['sock'], 1 << 24)]
+    writers, per_writer = 4, 150
+    received = [[], []]
+    errors = []
+
+    def reader(i):
+        try:
+            for _ in range(writers * per_writer):
+                ftype, payload = conns[i].recv()
+                received[i].append(bytes(payload))
+        except Exception as err:
+            errors.append(err)
+
+    def writer(i, w):
+        try:
+            for k in range(per_writer):
+                conns[i].send(wire.DATA, bytes([w]) * (1 + (k * 7919) % 70_000))
+        except Exception as err:
+            errors.append(err)
+    threads = [threading.Thread(target=reader, args=(i,)) for i in (0, 1)]
+    threads += [threading.Thread(target=writer, args=(i, w)) for i in (0, 1) for w in range(writers)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(60)
+    for conn in conns:
+        conn.close()
+    assert not errors, errors
+    for got in received:
+        assert len(got) == writers * per_writer
+        # every frame arrived whole (one writer's bytes only)
+        assert all(len(set(p)) == 1 for p in got)
+
+
+def test_frameconn_close_does_not_wait_for_a_blocked_sender():
+    a, b = _pair()
+    conn = wire.FrameConn(a, 1 << 30)
+    a.settimeout(None)
+
+    def flood():
+        try:
+            while True:
+                conn.send(wire.DATA, b'x' * (1 << 20))  # the peer never reads: blocks in sendall
+        except Exception:
+            pass
+    t = threading.Thread(target=flood, daemon=True)
+    t.start()
+    time.sleep(0.3)
+    start = time.monotonic()
+    conn.close()
+    assert time.monotonic() - start < 1
+    t.join(2)
+    assert not t.is_alive()
+    b.close()
+
+
+def test_bridge_stalled_connections_do_not_block_the_sender():
+    limits = _limits(connect_timeout=10, handshake_timeout=5)
+    send, recv = _bridge_pair(limits=limits)
+    lp = _Loop()
+    silent = []
+    try:
+        task = asyncio.run_coroutine_threadsafe(_drain(recv), lp.loop)
+        # connections that never answer the challenge (each would hold the handshake for 5 s)
+        silent = [socket.create_connection(('127.0.0.1', recv.port)) for _ in range(3)]
+        time.sleep(0.2)
+        start = time.monotonic()
+        send.start_send()
+        send.put(0, 'real')
+        send.close()
+        assert task.result(10) == [(0, 'real')]
+        assert time.monotonic() - start < 3
+    finally:
+        for sock in silent:
+            sock.close()
+        lp.close()
+
+
+def test_bridge_drops_items_without_an_int_counter():
+    recv = Bridge_network(_from='h@1:1', _to=':', bridge_id='b5', run_key=b'k' * 32, mode='recv', limits=_limits())
+    lp = _Loop()
+    try:
+        task = asyncio.run_coroutine_threadsafe(_drain(recv), lp.loop)
+        sock = auth.connect('127.0.0.1', recv.port, b'k' * 32, b'data|b5', 2)
+        for payload in (codec.encode((None, 'x')), codec.encode('ab'), codec.encode(('1', 'x')),
+                        codec.encode((None, '__livenodes_bridge_end_of_stream__')), codec.encode((0, 'ok'))):
+            sock.sendall(wire.frame(wire.DATA, payload))
+        sock.sendall(wire.frame(wire.END_OF_STREAM))
+        assert task.result(10) == [(0, 'ok')]
+        assert recv._buffered_bytes == 0
+        sock.close()
+    finally:
+        lp.close()
+
+
+def test_wait_writable_wakes_every_waiter():
+    """Several tasks of one node (one per input) can wait for the same congested output."""
+    limits = _limits(send_buffer=64 * 1024, recv_entries=8, recv_bytes=1 << 30)
+    send, recv = _bridge_pair(limits=limits)
+    lp = _Loop()
+    try:
+        send.start_send()
+        item = b'z' * 10_000
+        deadline = time.monotonic() + 20
+        i = 0
+        while not send.congested() and time.monotonic() < deadline:
+            send.put(i, item)
+            i += 1
+            time.sleep(0.0005)
+        assert send.congested()
+
+        async def waiters_then_drain():
+            waits = [asyncio.ensure_future(send.wait_writable()) for _ in range(3)]
+            await asyncio.sleep(0.1)
+            assert len(send._state['wakers']) == 3
+            drain = asyncio.ensure_future(_drain(recv))
+            await asyncio.wait_for(asyncio.gather(*waits), 10)
+            return drain
+        drain = lp.run(waiters_then_drain(), timeout=20)
+        send.close()
+        lp.run(asyncio.wait_for(drain, 10))
+    finally:
+        lp.close()
+
+
+def test_abort_interrupts_a_hanging_connect():
+    """The receiving host froze: TCP connects (kernel backlog) but no challenge ever comes."""
+    listener = socket.create_server(('127.0.0.1', 0), backlog=4)  # never accepts
+    limits = _limits(connect_timeout=30, handshake_timeout=30)
+    send = Bridge_network(_from=':', _to='h@:', bridge_id='b6', run_key=b'k' * 32, mode='send', limits=limits)
+    send.set_peer('127.0.0.1', listener.getsockname()[1])
+    try:
+        send.start_send()
+        send.put(0, 'never delivered')
+        time.sleep(0.5)
+        start = time.monotonic()
+        send.abort()
+        send._feeder.join(5)
+        assert not send._feeder.is_alive()
+        assert time.monotonic() - start < 3
+    finally:
+        listener.close()
+
+
+def test_stop_recv_from_another_thread():
+    send, recv = _bridge_pair(limits=_limits(send_buffer=1 << 16))
+    lp = _Loop()
+    try:
+        send.start_send()
+        send.put(0, b'x' * 1000)
+        lp.run(asyncio.wait_for(recv.update(), 5))
+        recv.stop_recv()  # from this (not the loop's) thread, as DistributedRun.close does
+        deadline = time.monotonic() + 10
+        while not send._state['broken'] and time.monotonic() < deadline:
+            send.put(1, b'y' * 100_000)
+            time.sleep(0.01)
+        assert send._state['broken']
     finally:
         lp.close()

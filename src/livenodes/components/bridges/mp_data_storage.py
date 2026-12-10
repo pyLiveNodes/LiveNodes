@@ -36,6 +36,12 @@ class Multiprocessing_Data_Storage(Logger):
         self._net_out = [b for bl in self.out_bridges.values() for b in bl if getattr(b, 'has_backpressure', False)]
 
     # _from thread
+    def start_sending(self):
+        """Called when the node starts: network output bridges open their connections (see Bridge_network)."""
+        for b in self._net_out:
+            b.start_send()
+
+    # _from thread
     def congested(self):
         return any(b.congested() for b in self._net_out)
 

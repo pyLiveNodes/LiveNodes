@@ -88,7 +88,8 @@ relay through the coordinator). `Bridge_network` is a `Bridge_stream` subclass w
   is inherited by the receiving computer; other processes close their copy, like
   `release_unused_pipe_ends`). The receiving node's event loop accepts, authenticates and reads it with an
   `asyncio.Protocol`.
-- sender: a feeder thread in the sending process connects (at `ready_send`), authenticates and writes
+- sender: a feeder thread in the sending process connects (when the node starts, i.e. after every computer of
+  that process forked), authenticates and writes
   batches of frames, so `put()` never does network I/O on the node's loop.
 
 The coordinator assigns each cross-host connection a bridge id, collects the receivers' ports from every
@@ -185,11 +186,14 @@ the same way:
   `join_all()` return right away (even if other nodes would run forever), `run_in_script` raises
   `RemoteHostLost` after stopping everything. `stop_all` doesn't wait for replies from a lost host and
   aborts the starting machine's network bridges. Bridges from the lost host end their streams, bridges
-  to it drop data. A connection that closes after `finished` is only a warning.
+  to it drop data, and a sender still connecting to it is interrupted. A connection that closes after
+  `finished` is normal (logged at info level).
 - Coordinator loss: a session whose control connection breaks stops and closes its computers and exits.
   Its forked computer processes don't hold the control socket (closed after fork) and, on Linux, die with
   the session (`PR_SET_PDEATHSIG`), so no orphaned runs are left on hosts.
-- A failed start (prepare/connect/setup on any host) tears down everything opened so far.
+- A failed start (prepare/connect/setup on any host) tears down everything opened so far. Computers that
+  were set up but never started stop right away (the stop is requested before the start signal is
+  released), and one computer failing to stop or close doesn't keep the others (or the sessions) open.
 
 ## Security and trust model
 
@@ -209,11 +213,17 @@ user. The design therefore treats **the token as full trust** and keeps everythi
   so someone reading unencrypted control traffic still can't authenticate a data connection. The bridge id
   is the context, so a connection for one bridge can't be used for another. Nothing is decoded before
   authentication except the fixed-size handshake frames (at most 4 KiB). Receivers keep listening until
-  one connection authenticates (a stray or hostile connection can't take a bridge down); the daemon
-  handles at most 32 connections at once, each must authenticate within 5 s.
+  one connection authenticates, running up to 8 handshakes at once (a stray, hostile or stalling
+  connection can't take a bridge or session down or keep the real peer waiting); the daemon handles at
+  most 32 connections at once. Every handshake (TLS included) must complete within 5 s in total: a peer
+  trickling bytes can't stretch it. This bounds what an unauthenticated peer can hold, but it is not
+  protection against a determined denial of service from inside the LAN.
 - TLS (optional): with `LIVENODES_TLS_CERT`, `LIVENODES_TLS_KEY` and `LIVENODES_TLS_CA` set on every
   machine, all control and data connections use mutual TLS, verified against that CA (no hostname check:
-  hosts are addressed by IP; trust comes from the CA plus the token). Without TLS only the handshake is
+  hosts are addressed by IP; trust comes from the CA plus the token). Control connections are read in
+  one thread while others send (pings, logs, draw states), which an `ssl.SSLSocket` doesn't allow
+  (OpenSSL forbids concurrent use of one connection): they run TLS on memory BIOs (`auth.TLSSocket`),
+  touching the TLS state only under a short lock and doing the socket I/O outside it. Without TLS only the handshake is
   authenticated: the frames after it are neither encrypted nor integrity protected, so an on-path
   attacker could read or alter data. Fine on a trusted lab network, not on an untrusted one.
 - Code is never shipped or installed: a session only instantiates classes installed on its host.
@@ -263,6 +273,12 @@ LN-Studio gets a "Distributed" toggle on the run action that passes `distributed
 - Remote rendering only for matplotlib views.
 - Linux and macOS (the daemon starts sessions as subprocesses and the computers use fork). Sessions
   fork their computer processes while their control threads run (as LN-Studio's executor already does).
+  All OpenSSL work of the package (TLS state, TLS contexts, HMAC) runs under one process-wide gate that
+  forks wait for, so a child never inherits OpenSSL in the middle of an operation (found by the TLS
+  integration test). Network senders only start connecting when their node starts (after all forks of
+  that process), and modules imported lazily on the connect path are imported up front: a child forked
+  while another thread held an import lock hung on its first `getaddrinfo`. OpenSSL use and lazy
+  imports by node code in other threads are not covered.
 
 ## Design review (Neon) and what changed
 
@@ -301,3 +317,61 @@ Not adopted (and why):
 - Prioritizing PING over `draw` frames on the control connection: every received frame counts as
   liveness, and the draw forwarder sends at most one state per view per tick, synchronously, so
   `draw` frames never queue up; a separate draw connection wasn't worth the complexity.
+
+## Code review (Neon) and what changed
+
+A read-only review of the implementation found three blockers, eleven important issues and some nits.
+
+Adopted:
+- Codec: zero-itemsize dtypes (`S0`, `U0`) are rejected (numpy allocates them as `S1`/`U1`, so 22 bytes
+  could claim gigabytes); numpy errors on absurd shapes become decode errors.
+- Failed starts: set-up but unstarted computers stop without waiting out timeouts (`Processor_base`
+  tracks its phase), `Graph.stop_all` and the session's stop/close guard each computer, and the
+  distributed run is always closed.
+- Pre-auth stalls: handshakes have a total deadline (TLS included); bridge receivers and sessions run
+  concurrent handshakes, first authenticated wins.
+- TLS control connections from several threads: `auth.TLSSocket` (see the trust model).
+- `FrameConn.close()` shuts the socket down before taking the send lock (a sender blocked by a frozen
+  peer no longer delays teardown).
+- Receiver: DATA items need an int counter (also fixes a byte-accounting leak for `ctr=None`, and DATA
+  frames can't fake the end of the stream).
+- `wait_writable`: a set of waiters guarded by the bridge's condition (multi-input nodes lost wakeups).
+- `abort()` interrupts a feeder that is still connecting (the socket is published before the
+  handshake, TCP connects are retried in 1 s slices); the exit-time join stops waiting once the bridge
+  broke.
+- `stop_recv()` from another thread schedules the transport's abort on its loop (and shuts the socket
+  down at once) instead of closing the fd under it.
+- Host daemon: the session's stdout is reserved for the port line before node modules are imported,
+  EOF/oversized output fail fast, the pipe is closed, sessions are reaped on each request, no session
+  starts while stopping, a failed `start()` cleans up.
+- Draw states: one sender at a time and nothing after the final state; Qt/Vispy views that fall back to
+  forwarding keep their shared memory too.
+- Request vs. connection loss race (`Processor_remote.request`), token edge cases (blank env value,
+  bare file name, concurrent/empty token file), parallel edges in `topo_order`.
+- Nits: session `max_frame` follows the coordinator, `PR_SET_PDEATHSIG` race check, UDP reply size in
+  encoded bytes, `_pid_alive(<=0)`, `send_all` on a zero-byte send, `livenodes run` honours
+  `LIVENODES_DISTRIBUTED` and all distributed flags, `LogForwarder` counts with `qsize()`.
+- Found while testing these fixes (Neon's design-review concern about forking with threads running,
+  made concrete): a computer forked while a feeder thread was connecting could hang (an inherited
+  import lock of `encodings.idna`, or OpenSSL). Feeders now start connecting when their node starts,
+  after all forks; `encodings.idna` is imported up front; all OpenSSL work runs under a gate that forks
+  wait for.
+- Tests: TLS end to end (full graph with draw states and logs) and TLS control connections under
+  concurrent use, host loss on the receiving side (kill and freeze), coordinator death (sessions and
+  their computer processes exit), teardown after a failed start, stalled connections, multiple
+  `wait_writable` waiters, aborting a hanging connect, zero-itemsize payloads.
+
+Adopted differently:
+- TLS from several threads: Neon proposed a single selector/asyncio loop per control connection; memory
+  BIOs give the same guarantee with a much smaller change to the blocking control code.
+- End-of-stream spoofing: an int-counter check on DATA frames instead of a private sentinel object (the
+  end of the stream is already its own frame type; the check closes both the spoofing and the
+  accounting leak).
+
+Not adopted (and why):
+- Full denial-of-service resistance against peers on the LAN (e.g. many connections that each stall up
+  to the 5 s handshake deadline): the trust model assumes a trusted network segment; what an
+  unauthenticated peer can hold is bounded, and that is documented.
+- End-to-end tests for pickle negotiation and for producer back-pressure through a whole graph: the
+  per-bridge pickle gating and the bridge/`wait_writable` back-pressure are covered by unit tests;
+  whole-graph versions would add slow tests for little extra coverage.

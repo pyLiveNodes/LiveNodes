@@ -16,9 +16,12 @@ from livenodes import Graph
 from livenodes.distributed import DistributedError, RemoteHostLost, discover
 from livenodes.distributed.placement import PlacementError
 
-import _dist_nodes as dn
-
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the host processes import the test nodes as the top-level module `_dist_nodes` (like an installed node
+# package): import them under the same name here
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import _dist_nodes as dn  # noqa: E402
 TOKEN = 'integration-test-token'
 
 
@@ -217,3 +220,154 @@ def test_remote_render(registry, tmp_path):
         assert plot.get_current_state() == {}
     finally:
         display_host.stop()
+
+
+@pytest.mark.parametrize('how', ['kill', 'freeze'])
+def test_host_lost_on_the_receiving_side_fails_without_hang(registry, how):
+    """Data flows from this machine to the lost host (and back): the local producer must not block on
+    the dead connection, and the run ends clearly."""
+    doomed = Host('doomedrecv', registry)
+    try:
+        counter = dn.Dist_counter(name='Endless', n=-1, delay=0.002, compute_on='local@')
+        square = dn.Dist_square(name='Square', compute_on='doomedrecv@')
+        square.add_input(counter, emit_port=counter.ports_out.data, recv_port=square.ports_in.data)
+        collect = dn.Dist_collect(name='Collect', compute_on='local@')
+        collect.add_input(square, emit_port=square.ports_out.data, recv_port=collect.ports_in.data)
+        graph = Graph(start_node=counter)
+
+        def kill_when_data_flows():
+            if collect.got_one.wait(30):
+                time.sleep(0.2)
+                getattr(doomed, how)()
+        killer = threading.Thread(target=kill_when_data_flows, daemon=True)
+        killer.start()
+        start = time.monotonic()
+        with pytest.raises(RemoteHostLost, match='doomedrecv'):
+            graph.run_in_script(timeout=60, distributed=CFG)
+        elapsed = time.monotonic() - start
+        killer.join(5)
+        assert elapsed < 30, f'took {elapsed:.1f}s'
+        assert len(collect.results()) > 0
+    finally:
+        doomed.kill()
+
+
+def test_graph_over_tls(registry, tmp_path, monkeypatch, caplog):
+    """Mutual TLS on every connection (control, sessions, data), with draw states and logs flowing on
+    the control connection while the coordinator sends requests."""
+    from distributed_unit_test import _make_ca
+    ca = _make_ca(tmp_path)
+    tls_env = {'LIVENODES_TLS_CERT': str(ca / 'node.pem'), 'LIVENODES_TLS_KEY': str(ca / 'node.key'),
+               'LIVENODES_TLS_CA': str(ca / 'ca.pem')}
+    host = Host('tlshost', registry, extra_env=tls_env)
+    try:
+        for name, value in tls_env.items():
+            monkeypatch.setenv(name, value)
+        counter = dn.Dist_counter(name='Count', n=200, delay=0.002, compute_on='tlshost@')
+        square = dn.Dist_square(name='Square', compute_on='local@')
+        square.add_input(counter, emit_port=counter.ports_out.data, recv_port=square.ports_in.data)
+        back = dn.Dist_square(name='Back', compute_on='tlshost@1:1')
+        back.add_input(square, emit_port=square.ports_out.data, recv_port=back.ports_in.data)
+        collect = dn.Dist_collect(name='Collect', compute_on='local@')
+        collect.add_input(back, emit_port=back.ports_out.data, recv_port=collect.ports_in.data)
+        view = dn.Dist_draw(name='View', compute_on='tlshost@')
+        view.add_input(counter, emit_port=counter.ports_out.data, recv_port=view.ports_in.data)
+        fail = dn.Dist_fail_at(name='Fail', at=5, compute_on='tlshost@')
+        fail.add_input(counter, emit_port=counter.ports_out.data, recv_port=fail.ports_in.data)
+        graph = Graph(start_node=counter)
+        with caplog.at_level(logging.INFO, logger='livenodes'):
+            # h1/h2 (plaintext) are skipped: they don't speak TLS
+            assert _run(graph)
+        assert collect.results() == [i ** 4 for i in range(200)]
+        assert view.get_current_state().get('value') == 199
+        assert any('[tlshost]' in r.getMessage() and 'dist test failure at 5' in r.getMessage()
+                   for r in caplog.records)
+    finally:
+        host.stop()
+
+
+def _descendants(pid):
+    out = subprocess.run(['ps', '-e', '-o', 'pid=,ppid='], capture_output=True, text=True).stdout
+    children = {}
+    pairs = [tuple(map(int, line.split())) for line in out.strip().splitlines()]
+    for child, parent in pairs:
+        children.setdefault(parent, []).append(child)
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def _running(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+
+
+COORDINATOR_SCRIPT = '''
+import sys, time
+import _dist_nodes as dn
+from livenodes import Graph
+counter = dn.Dist_counter(name='Endless', n=-1, delay=0.005, compute_on='orphan@')
+square = dn.Dist_square(name='Square', compute_on='orphan@1:1')
+square.add_input(counter, emit_port=counter.ports_out.data, recv_port=square.ports_in.data)
+collect = dn.Dist_collect(name='Collect', compute_on='local@')
+collect.add_input(square, emit_port=square.ports_out.data, recv_port=collect.ports_in.data)
+graph = Graph(start_node=counter)
+graph.start_all(distributed=dict(lan=False))
+collect.got_one.wait(30)
+print('RUNNING', flush=True)
+time.sleep(600)
+'''
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='uses /proc')
+def test_coordinator_death_ends_the_remote_session(registry):
+    """The starting machine dies mid-run: the host's session and its computer processes exit (heartbeat
+    timeout), the host daemon keeps running."""
+    host = Host('orphan', registry)
+    coordinator = None
+    try:
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([HERE, os.environ.get('PYTHONPATH', '')]))
+        coordinator = subprocess.Popen([sys.executable, '-c', COORDINATOR_SCRIPT], env=env, stdout=subprocess.PIPE,
+                                       text=True)
+        assert coordinator.stdout.readline().strip() == 'RUNNING'
+        session_procs = _descendants(host.proc.pid)
+        assert len(session_procs) >= 2  # the session and its computer process(es)
+        coordinator.kill()
+        coordinator.wait(10)
+        deadline = time.monotonic() + 20
+        while any(_running(p) for p in session_procs) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not [p for p in session_procs if _running(p)]
+        assert host.proc.poll() is None
+    finally:
+        if coordinator is not None:
+            if coordinator.poll() is None:
+                coordinator.kill()
+                coordinator.wait(10)
+            coordinator.stdout.close()
+        host.stop()
+
+
+def test_teardown_after_a_failed_start_does_not_wait_out_timeouts(monkeypatch):
+    """Computers that were set up but never started (the start failed elsewhere) stop right away."""
+    from livenodes.components.computer import Processor_process
+    counter = dn.Dist_counter(name='Count', n=-1, delay=0.01, compute_on='1:1')
+    square = dn.Dist_square(name='Square', compute_on='2:1')
+    square.add_input(counter, emit_port=counter.ports_out.data, recv_port=square.ports_in.data)
+    graph = Graph(start_node=counter)
+
+    def failing_start(self):
+        raise RuntimeError('start failed')
+    monkeypatch.setattr(Processor_process, 'start', failing_start)
+    with pytest.raises(RuntimeError, match='start failed'):
+        graph.start_all(start_timeout=30, stop_timeout=30, close_timeout=30)
+    monkeypatch.undo()
+    start = time.monotonic()
+    graph.stop_all()
+    assert time.monotonic() - start < 10

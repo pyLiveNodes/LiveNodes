@@ -165,17 +165,25 @@ class Graph(Logger):
             cmp.join(timeout)
 
     def stop_all(self):
-        self.info('Stopping computers')
-        for cmp in self.computers:
-            cmp.stop()
+        try:
+            self.info('Stopping computers')
+            for cmp in self.computers:
+                try:
+                    cmp.stop()
+                except Exception:
+                    # keep going: every computer must be closed (and a distributed run torn down)
+                    self.logger.exception(f'Stopping {cmp} failed')
 
-        self.info('Closing computers')
-        for cmp in self.computers:
-            cmp.close()
-
-        self.computers = []
-        if self._distributed is not None:
-            self._distributed.close()
+            self.info('Closing computers')
+            for cmp in self.computers:
+                try:
+                    cmp.close()
+                except Exception:
+                    self.logger.exception(f'Closing {cmp} failed')
+        finally:
+            self.computers = []
+            if self._distributed is not None:
+                self._distributed.close()
 
     def run_in_script(self, timeout=None, distributed=None):
         # TODO: rething this what is the api we actually can call here. ie sine local has a different api than thread and process i'm not sure if this works anymore...

@@ -64,7 +64,6 @@ class LogForwarder(logging.Handler):
         self.conn = conn
         self.pid = os.getpid()
         self.pending = queue.SimpleQueue()
-        self.size = 0
         self.dropped = 0
         self.setFormatter(logging.Formatter('%(message)s'))
         self.thread = threading.Thread(target=self._run, name='livenodes log forwarder', daemon=True)
@@ -73,14 +72,13 @@ class LogForwarder(logging.Handler):
     def emit(self, record):
         if os.getpid() != self.pid or record.levelno < self.level:
             return
-        if self.size >= self.MAX_PENDING:
+        if self.pending.qsize() >= self.MAX_PENDING:
             self.dropped += 1
             return
         try:
             msg = self.format(record)
         except Exception:
             msg = str(record.msg)
-        self.size += 1
         self.pending.put({'op': 'log', 'level': record.levelno, 'msg': msg, 'process': record.processName,
                           'thread': record.threadName})
 
@@ -91,7 +89,6 @@ class LogForwarder(logging.Handler):
     def _run(self):
         while True:
             msg = self.pending.get()
-            self.size -= 1
             if msg is None:
                 return
             if self.dropped:
@@ -130,6 +127,9 @@ class Session:
         self.forwarder = None
         self.display = None
         self._threads = []
+        # draw states go out one at a time, and nothing after the final one (sent with 'finished')
+        self._draw_lock = threading.Lock()
+        self._draw_final = False
 
     # --- threads ---------------------------------------------------------------------------------
     def _reader(self):
@@ -159,17 +159,25 @@ class Session:
     def _monitor(self):
         while self.running and not self.stopped:
             if self.computers and all(c.is_finished() for c in self.computers):
-                self._send_draw_states()
+                self._send_draw_states(final=True)
                 self._event('finished')
                 return
             time.sleep(0.01)
 
     def _draw_loop(self):
-        while self.running and self.draw_views:
+        while self.running and self.draw_views and not self._draw_final:
             self._send_draw_states()
             time.sleep(DRAW_INTERVAL)
 
-    def _send_draw_states(self):
+    def _send_draw_states(self, final=False):
+        with self._draw_lock:
+            if self._draw_final:
+                return
+            if final:
+                self._draw_final = True
+            self._send_draw_states_locked()
+
+    def _send_draw_states_locked(self):
         for name, view in list(self.draw_views.items()):
             try:
                 state = view.get_current_state()
@@ -238,7 +246,10 @@ class Session:
         self.running = False
         try:
             if self.computers and not self.stopped:
-                self.op_stop({})
+                try:
+                    self.op_stop({})
+                except Exception:
+                    pass
             if self.computers:
                 self.op_close({})
         finally:
@@ -250,6 +261,7 @@ class Session:
         from livenodes.components.connection import Connection
 
         self.limits = wire.Limits.from_dict(msg.get('limits', {}))
+        self.conn.max_frame = self.limits.max_frame
         level = int(msg.get('log_level', logging.INFO))
         logger.setLevel(level)
         self.forwarder = LogForwarder(self.conn, level)
@@ -328,6 +340,7 @@ class Session:
                 self.render_views[name] = node
             elif isinstance(node, View):
                 logger.warning(f'{name}: only matplotlib views render on a host, forwarding its drawing instead')
+                node._cleanup = _keep_shm
                 self.draw_views[name] = node
         return {'ports': ports}
 
@@ -364,20 +377,35 @@ class Session:
 
     def op_stop(self, msg):
         self.stopped = True
+        errors = []
         for computer in self.computers:
-            computer.stop()
+            try:
+                computer.stop()
+            except Exception as err:
+                # keep going: every computer must stop
+                logger.exception(f'session {self.name}: stopping {computer} failed')
+                errors.append(err)
+        if errors:
+            raise errors[0]
 
     def op_close(self, msg):
         self.stopped = True
+        errors = []
         try:
             for computer in self.computers:
-                computer.close()
+                try:
+                    computer.close()
+                except Exception as err:
+                    logger.exception(f'session {self.name}: closing {computer} failed')
+                    errors.append(err)
         finally:
             self.computers = []
             self.draw_views = {}
             if self.display is not None:
                 self.display.close()
                 self.display = None
+        if errors:
+            raise errors[0]
 
 
 def _keep_shm(*args):
@@ -388,10 +416,14 @@ def _protect_forks(control_sock):
     """Computer processes forked from here: close their copy of the control connection (only the session
     may hold it, so a dead session shows up as a closed connection at the coordinator), and on Linux let
     them die with the session instead of running on as orphans."""
+    # the plain socket below a TLS connection (see auth.TLSSocket)
+    raw_sock = getattr(control_sock, 'sock', control_sock)
+    session_pid = os.getpid()
+
     def after_in_child():
         try:
             # detach first: the child's copy of the socket object must not close the fd number again later
-            os.close(control_sock.detach())
+            os.close(raw_sock.detach())
         except OSError:
             pass
         if sys.platform.startswith('linux'):
@@ -401,6 +433,9 @@ def _protect_forks(control_sock):
                 ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
             except Exception:
                 pass
+            if os.getppid() != session_pid:
+                # the session died while forking (before the death signal was set up)
+                os._exit(1)
     os.register_at_fork(after_in_child=after_in_child)
 
 
@@ -451,35 +486,28 @@ def main(argv=None):
         print('session: no token on stdin', file=sys.stderr)
         return 2
     key = auth.derive_key(token)
+    # stdout carries only the port line to the host daemon: everything else that writes to stdout (imported
+    # modules, nodes) goes to stderr
+    port_out = os.fdopen(os.dup(1), 'w')
+    sys.stdout.flush()
+    os.dup2(2, 1)
     for module in args.imports:
         importlib.import_module(module)
 
     limits = wire.Limits()
     listener = socket.socket(socket.AF_INET6 if ':' in args.bind else socket.AF_INET, socket.SOCK_STREAM)
     listener.bind((args.bind, 0))
-    listener.listen(4)
-    print(f'LIVENODES_SESSION_PORT {listener.getsockname()[1]}', flush=True)
-    # nothing reads our stdout anymore (nodes may print): send it to stderr
-    os.dup2(2, 1)
+    listener.listen(8)
+    port_out.write(f'LIVENODES_SESSION_PORT {listener.getsockname()[1]}\n')
+    port_out.close()
 
     deadline = time.monotonic() + limits.connect_timeout
-    tls = auth.server_tls_context()
-    sock = None
-    while sock is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            print('session: the coordinator did not connect, exiting', file=sys.stderr)
-            return 1
-        listener.settimeout(remaining)
-        try:
-            raw, addr = listener.accept()
-        except socket.timeout:
-            continue
-        try:
-            sock = auth.accept_wrap(raw, key, b'session', limits.handshake_timeout, tls)
-        except Exception as err:
-            logger.warning(f'session {args.name}: rejected connection from {addr[0]}: {err!r}')
+    sock = auth.accept_first(listener, key, b'session', deadline, limits.handshake_timeout,
+                             auth.server_tls_context(), name=f'session {args.name}')
     listener.close()
+    if sock is None:
+        print('session: the coordinator did not connect, exiting', file=sys.stderr)
+        return 1
     conn = wire.FrameConn(sock, limits.max_frame, allow_pickle=False, peer='coordinator')
     return Session(conn, args.name, args.bind, args.allow_pickle, key=key).run()
 

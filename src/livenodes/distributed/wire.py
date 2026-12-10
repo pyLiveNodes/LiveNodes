@@ -8,6 +8,7 @@ import os
 import socket
 import struct
 import threading
+import time
 
 from . import codec
 
@@ -103,11 +104,21 @@ def configure_socket(sock):
         pass
 
 
-def recv_exactly(sock, n, what='frame'):
+def _before_recv(sock, deadline):
+    """With a deadline: limit the next recv to the time left (a peer trickling bytes can't stretch it)."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout('deadline passed')
+        sock.settimeout(remaining)
+
+
+def recv_exactly(sock, n, what='frame', deadline=None):
     buf = bytearray(n)
     view = memoryview(buf)
     got = 0
     while got < n:
+        _before_recv(sock, deadline)
         k = sock.recv_into(view[got:], n - got)
         if k == 0:
             raise PeerClosed(f'connection closed inside a {what} ({got} of {n} bytes)', truncated=True)
@@ -115,20 +126,22 @@ def recv_exactly(sock, n, what='frame'):
     return buf
 
 
-def recv_frame(sock, max_len):
+def recv_frame(sock, max_len, deadline=None):
     """Blocking read of one frame -> (type, payload bytearray). Raises PeerClosed at the end of the stream
-    (truncated=True if it ended inside a frame) and ProtocolError for oversized frames."""
+    (truncated=True if it ended inside a frame) and ProtocolError for oversized frames. ``deadline``
+    (time.monotonic()) bounds the whole frame, not each recv call."""
+    _before_recv(sock, deadline)
     first = sock.recv(HEADER.size)
     if not first:
         raise PeerClosed('connection closed')
     if len(first) < HEADER.size:
-        first = bytes(first) + bytes(recv_exactly(sock, HEADER.size - len(first), 'frame header'))
+        first = bytes(first) + bytes(recv_exactly(sock, HEADER.size - len(first), 'frame header', deadline))
     ftype, length = HEADER.unpack(first)
     if length > max_len:
         raise ProtocolError(f'{FRAME_NAMES.get(ftype, ftype)} frame of {length} bytes exceeds the limit of {max_len}')
     if length == 0:
         return ftype, bytearray()
-    return ftype, recv_exactly(sock, length)
+    return ftype, recv_exactly(sock, length, deadline=deadline)
 
 
 def send_all(sock, data, timeout=None):
@@ -139,6 +152,8 @@ def send_all(sock, data, timeout=None):
         sock.settimeout(timeout)
     while view:
         sent = sock.send(view)
+        if not sent:
+            raise ConnectionError('socket connection broken')
         view = view[sent:]
 
 
@@ -182,18 +197,20 @@ class FrameConn:
             return decode_control(payload, self.allow_pickle)
 
     def close(self):
-        with self._send_lock:
-            if self.closed:
-                return
-            self.closed = True
+        # shut the socket down before taking the send lock: a sender blocked in sendall (a frozen peer)
+        # holds the lock and is released by the shutdown
+        if self.closed:
+            return
+        self.closed = True
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        with self._send_lock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
 
 
 def decode_control(payload, allow_pickle=False):

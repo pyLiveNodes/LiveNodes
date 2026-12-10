@@ -53,11 +53,12 @@ class Processor_remote(Logger):
 
     # --- control connection ------------------------------------------------------------------------
     def request(self, op, timeout, **kwargs):
-        if self.lost is not None:
-            raise HostLost(self.lost)
         rid = next(self._ids)
         slot = {'event': threading.Event(), 'reply': None}
         with self._lock:
+            # checked under the lock: _connection_ended sets lost and wakes the pending requests under it
+            if self.lost is not None:
+                raise HostLost(self.lost)
             self._pending[rid] = slot
         try:
             self.conn.send_control({'op': op, 'id': rid, **kwargs})
@@ -132,11 +133,13 @@ class Processor_remote(Logger):
             return
         if self._finished_by_session:
             # all nodes there finished already: nothing is lost, but nothing can be stopped/closed either
-            logger.warning(f"host '{self.host.name}' closed the connection after its nodes finished ({err!r})")
+            logger.info(f"host '{self.host.name}' closed the connection after its nodes finished ({err!r})")
             self._closed = True
-            self.lost = f"host '{self.host.name}' disconnected"
+            with self._lock:
+                self.lost = f"host '{self.host.name}' disconnected"
         else:
-            self.lost = f"host '{self.host.name}' ({self.host.address}:{self.host.port}) lost mid-run: {err!r}"
+            with self._lock:
+                self.lost = f"host '{self.host.name}' ({self.host.address}:{self.host.port}) lost mid-run: {err!r}"
             logger.error(self.lost)
             if self.on_lost is not None:
                 try:
