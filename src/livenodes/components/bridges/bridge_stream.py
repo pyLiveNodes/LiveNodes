@@ -128,8 +128,8 @@ class Bridge_stream(Bridge):
         if self._update_streak >= _UPDATE_BUDGET:
             self._update_streak = 0
             await asyncio.sleep(0)
+        # (no reset when waiting for data below: a transport may refill without ever suspending)
         while not inbox:
-            self._update_streak = 0
             await self._fill_inbox()
         return self._take()
 
