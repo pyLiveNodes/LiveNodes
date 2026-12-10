@@ -44,6 +44,20 @@ To disable assertion checks for types etc use
 PYTHONOPTIMIZE=1 lns
 ```
 
+# Benchmarks
+
+`benchmarks/run.py` runs representative graphs (a chain of light nodes, fan-out/fan-in, and a
+sensor -> window -> features -> classifier pipeline), all in one event loop, spread over threads and
+over processes. It reports run time, messages per second, end-to-end latency for the paced scenario,
+and the user-code floor (the same node code called directly, without the framework).
+
+```
+python benchmarks/run.py                                     # all scenarios, best of 3
+python benchmarks/run.py chain_local --repeat 5
+git worktree add /tmp/ln-main main                           # A/B against another checkout,
+python benchmarks/run.py --baseline-src /tmp/ln-main/src     # runs interleaved per scenario
+```
+
 # Testing
 
 1. `pip install -r requirements_setup.txt`

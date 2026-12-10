@@ -29,6 +29,10 @@ class EventHandshakeChild:
         self.complete.set()
         # swallow nothing–propagate exceptions normally
 
+# seconds between checks whether the sub-computers of a thread/process computer finished
+CHILD_POLL_INTERVAL = 0.005
+
+
 def child_main(location, successor, successor_args,
                 ready_event, start_event, stop_event, close_event,
                 subprocess_log_queue):
@@ -61,9 +65,12 @@ def child_main(location, successor, successor_args,
             proc.start()
     
     # wait on stop_request or all finish
+    # Check the computers first, so finished ones don't wait out a poll interval. The interval is short
+    # (both checks are cheap, local calls) as it adds directly to the time a finished graph takes to
+    # report back, once per nesting level (process -> thread -> local).
     stop_request, stop_complete, stop_timeout = stop_event
-    all_done = False
-    while not stop_request.wait(timeout=0.1) and not all_done:
+    all_done = all(c.is_finished() for c in computers)
+    while not all_done and not stop_request.wait(timeout=CHILD_POLL_INTERVAL):
         all_done = all(c.is_finished() for c in computers)
 
     log.info(f'Requested stop: {stop_request.is_set()}, All Done: {all_done}')

@@ -94,4 +94,4 @@ def test_close_does_not_block_without_a_reader():
     bridge.close()
     bridge.close()   # idempotent
     assert time.monotonic() - t < 1.0
-    bridge.queue.cancel_join_thread()   # nobody reads in this test: don't wait for the feeder at exit
+    bridge.cancel_join_thread()   # nobody reads in this test: don't wait for the feeder at exit

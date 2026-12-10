@@ -2,6 +2,7 @@ from collections import defaultdict
 from .node import Node
 from .components.computer import parse_location, Processor_process
 from .components.node_logger import Logger
+from .components.bridges import release_unused_pipe_ends
 
 class Graph(Logger):
 
@@ -74,6 +75,13 @@ class Graph(Logger):
         self.info('Setting up computers')
         for cmp in self.computers:
             cmp.setup()
+
+        # every computer process is forked now: drop the bridge resources this (main) process inherited
+        # but doesn't use (e.g. pipe ends of process bridges between two computer processes)
+        # (every bridge is listed twice, as emit of one node and recv of another: collect each once)
+        release_unused_pipe_ends('', {b for node_bridges in bridges.values()
+                                      for b in (*(b for port_bridges in node_bridges['emit'].values() for b in port_bridges),
+                                                *node_bridges['recv'].values())})
 
         self.info('Starting up computers')
         for cmp in self.computers:

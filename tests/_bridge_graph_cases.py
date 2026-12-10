@@ -46,7 +46,7 @@ def _finish(g, ok):
     print('RESULT', bool(ok()), finished, flush=True)
 
 
-def late_receiver_with_empty_input():
+def late_receiver_with_empty_input(src_loc='1:1', sink_loc='2:1'):
     """Two required inputs; one sends an item, the other nothing. Both close before the receiver
     starts listening. The receiver must still process the item (the empty input is closed)."""
     a_done, b_done, processed = mp.Event(), mp.Event(), mp.Event()
@@ -76,9 +76,9 @@ def late_receiver_with_empty_input():
         def process(self, data=None, other=None, **kwargs):
             processed.set()
 
-    a = Source(name='A', compute_on='1:1', done=a_done, values=[b'one'])
-    b = Source(name='B', compute_on='1:1', done=b_done, values=[])
-    c = Sink(name='C', compute_on='2:1')
+    a = Source(name='A', compute_on=src_loc, done=a_done, values=[b'one'])
+    b = Source(name='B', compute_on=src_loc, done=b_done, values=[])
+    c = Sink(name='C', compute_on=sink_loc)
     c.add_input(a, a.ports_out.data, c.ports_in.data)
     c.add_input(b, b.ports_out.data, c.ports_in.other)
     g = Graph(a)
@@ -126,4 +126,6 @@ def cross_sending_processes():
 
 if __name__ == '__main__':
     {'late_receiver_with_empty_input': late_receiver_with_empty_input,
+     # same over thread bridges (they gained the end-of-stream marker of the process bridge)
+     'late_receiver_with_empty_input_threads': lambda: late_receiver_with_empty_input('1', '2'),
      'cross_sending_processes': cross_sending_processes}[sys.argv[1]]()

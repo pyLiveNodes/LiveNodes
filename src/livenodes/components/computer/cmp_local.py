@@ -74,9 +74,12 @@ def local_child_main(location, successor, successor_args,
             stop_complete.set()
             await loop.run_in_executor(None, close_request.wait)
         else:
-            # we will set the stop_request ourselves and then reset, as we cannot cancel the loop.run_in_executor(None, stop_request.wait) otherwise
+            # set the stop_request ourselves, as we cannot cancel the loop.run_in_executor(None, stop_request.wait) otherwise.
+            # Don't clear it again: the executor thread may not have entered wait() yet and would then block
+            # forever (and with it the interpreter exit, which joins executor threads). The events belong to
+            # this run only.
             stop_request.set()
-            stop_request.clear()
+            await stop_future
             # we did not need to stop, but we can still signal completion
             stop_complete.set()
         # cancel any still-pending tasks
@@ -86,9 +89,19 @@ def local_child_main(location, successor, successor_args,
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         
-    loop.run_until_complete(_run_until())
-    loop.run_until_complete(loop.shutdown_asyncgens())
-    loop.close()
+    try:
+        loop.run_until_complete(_run_until())
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    finally:
+        loop.close()
+        # However the loop ended (also without node.stop(), e.g. a node failed): nothing reads these
+        # inputs anymore, so senders in other processes must not wait at their exit to deliver to them
+        for node_bridges in bridges:
+            for bridge in node_bridges['recv'].values():
+                try:
+                    bridge.stop_recv()
+                except Exception:
+                    log.exception(f'Could not release input bridge {bridge}')
     close_complete.set()
     log.info(f"[{location}] child_main exiting <<<")
 
