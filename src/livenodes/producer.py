@@ -24,6 +24,8 @@ class Producer(Node, abstract_class=True):
 
         self.stop_event = th.Event()
         self.finished_event = th.Event()
+        # thread running this node's event loop (set in _onstart)
+        self._loop_thread = None
 
 
     def __init_subclass__(cls, abstract_class=False):
@@ -75,7 +77,8 @@ class Producer(Node, abstract_class=True):
                 # generator empty, thus stopping the production :-)
                 self.stop_event.set()
 
-            self._report(node=self)            
+            if self.reporters:
+                self._report(node=self)
             # allow others to chime in
             await asyncio.sleep(0)
 
@@ -85,9 +88,15 @@ class Producer(Node, abstract_class=True):
 
     def _onstop(self):
         self.stop_event.set()
-        self.finished_event.wait(timeout=1)
+        # Wait for the production loop to wrap up, but only from another thread: the loop runs as a
+        # task on this node's event loop, so blocking that thread can't let it finish. stop() normally
+        # runs there (also via _finish() from the production loop itself, before finished_event is set),
+        # where this wait used to always run into its 1 s timeout.
+        if th.get_ident() != self._loop_thread:
+            self.finished_event.wait(timeout=1)
 
     def _onstart(self):
+        self._loop_thread = th.get_ident()
         self.stop_event.clear()
         self.finished_event.clear()
 

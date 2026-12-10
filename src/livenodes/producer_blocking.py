@@ -66,6 +66,7 @@ class Producer_Blocking(Producer, abstract_class=True):
     
     # main thread (interfaced by node system)
     def _onstart(self):
+        self._loop_thread = th.get_ident()
         # daemon => kill once main thread is done, see: https://stackoverflow.com/questions/190010/daemon-threads-explanation
         self.subprocess = th.Thread(target=self._blocking_onstart, daemon=True, args=(self.stop_event,))
         self.subprocess.start()

@@ -49,7 +49,8 @@ class Producer_async(Producer, abstract_class=True):
                 # Received no data from the generator, thus stopping the production :-) 
                 self.stop_event.set()
 
-            self._report(node=self)            
+            if self.reporters:
+                self._report(node=self)
             # allow others to chime in
             await asyncio.sleep(0)
 
